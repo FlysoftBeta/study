@@ -1,0 +1,145 @@
+import { mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  ContextEngine,
+  JsonContextStore,
+  MonotonicIdGenerator,
+  ScriptedModelProvider,
+} from "../src/index.js";
+import { TestClock } from "./helpers.js";
+
+const temporaryDirectories: string[] = [];
+afterEach(async () => {
+  await Promise.all(
+    temporaryDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true })),
+  );
+});
+
+describe("JsonContextStore", () => {
+  it("keeps the last complete snapshot when a later atomic write fails", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "context-engine-failure-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const store = await JsonContextStore.open(file);
+    const engine = new ContextEngine({
+      store,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const conversation = await engine.createConversation({
+      mode: "interactive",
+      systemInstructions: ["last good snapshot"],
+    });
+
+    const savedDirectory = `${directory}-saved`;
+    await rename(directory, savedDirectory);
+    await writeFile(directory, "blocks mkdir", "utf8");
+    await expect(
+      engine.createTurn({
+        conversationId: conversation.id,
+        parentTurnId: null,
+        userContent: "must roll back",
+      }),
+    ).rejects.toBeDefined();
+    await unlink(directory);
+    await rename(savedDirectory, directory);
+
+    expect(await engine.getConversation(conversation.id)).toMatchObject({
+      rootTurnId: null,
+    });
+    const reopened = new ContextEngine({
+      store: await JsonContextStore.open(file),
+    });
+    expect(await reopened.getConversation(conversation.id)).toMatchObject({
+      rootTurnId: null,
+    });
+  });
+
+  it("round-trips every runtime entity and selected cursor", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "context-engine-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const firstStore = await JsonContextStore.open(file);
+    const engine = new ContextEngine({
+      store: firstStore,
+      provider: new ScriptedModelProvider(),
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const conversation = await engine.createConversation({
+      mode: "autonomous",
+      systemInstructions: ["Persist state."],
+    });
+    const turn = await engine.createTurn({
+      conversationId: conversation.id,
+      parentTurnId: null,
+      userContent: "work",
+    });
+    const { run, rootBranch } = await engine.startRun({ turnId: turn.id });
+    const reminder = await engine.scheduleReminder({
+      runId: run.id,
+      content: "persist reminder",
+      authority: "system",
+      trigger: { kind: "before-next-model-call" },
+      placement: { kind: "tail" },
+      lifetime: { kind: "one-model-call" },
+    });
+    const call = await engine.prepareModelCall(rootBranch.id);
+    const steer = await engine.queueSteer({
+      runId: run.id,
+      branchId: rootBranch.id,
+      content: "persist steer",
+    });
+    const committed = await engine.commitModelOutput({
+      modelCallId: call.modelCall.id,
+      output: {
+        toolCalls: [
+          { id: "persist-call", name: "p", arguments: {}, toolRevision: "1" },
+        ],
+      },
+    });
+    const finalRevisionId = committed.branch.contextRevisionId;
+    const revision = await engine.getContextRevision(finalRevisionId);
+    const result = await Promise.all(
+      revision.blockIds.map((id) => engine.getBlock(id)),
+    );
+    const resultBlock = result.find((block) => block.kind === "tool-result");
+    expect(resultBlock?.kind).toBe("tool-result");
+    await engine.selectExecutionBranch({
+      runId: run.id,
+      branchId: rootBranch.id,
+    });
+    await engine.selectRun({ turnId: turn.id, runId: run.id });
+
+    const reopened = new ContextEngine({
+      store: await JsonContextStore.open(file),
+    });
+    expect(await reopened.getConversation(conversation.id)).toMatchObject({
+      id: conversation.id,
+    });
+    expect(await reopened.getTurn(turn.id)).toMatchObject({
+      selectedRunId: run.id,
+    });
+    expect((await reopened.getRunGraph(run.id)).run.selectedBranchId).toBe(
+      rootBranch.id,
+    );
+    expect((await reopened.getBranch(rootBranch.id)).contextRevisionId).toBe(
+      finalRevisionId,
+    );
+    expect(await reopened.getReminder(reminder.id)).toMatchObject({
+      status: "expired",
+      deliveryCount: 1,
+    });
+    expect(await reopened.getSteer(steer.id)).toMatchObject({
+      status: "applied",
+    });
+    if (resultBlock?.kind !== "tool-result") throw new Error("unreachable");
+    expect(
+      (await reopened.getObservation(resultBlock.observationId)).resultKind,
+    ).toBe("cancelled");
+  });
+});

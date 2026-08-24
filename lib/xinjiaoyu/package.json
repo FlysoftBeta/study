@@ -1,0 +1,32 @@
+{
+  "name": "@learn/xinjiaoyu",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p examples/tsconfig.json",
+    "test": "tsx --test test/**/*.test.ts",
+    "browser-runtime:install": "node scripts/install-browser-runtime.mjs",
+    "auth": "tsx src/cli/auth.ts",
+    "example": "tsx examples/complete.ts",
+    "fetch": "tsx src/cli/fetch-questions.ts",
+    "summarize": "tsx src/cli/summarize-packets.ts"
+  },
+  "dependencies": {
+    "puppeteer-core": "^24.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "tsx": "^4.20.4",
+    "typescript": "^5.9.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
