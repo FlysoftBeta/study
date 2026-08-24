@@ -77,6 +77,7 @@ describe("Model Call failure, cancellation, and recovery", () => {
     expect((await engine.getRunGraph(root.runId)).modelCalls[0]).toMatchObject({
       status: "cancelled",
       failure: null,
+      cancellationReason: "stop",
     });
     expect((await engine.getBranch(root.branchId)).state.kind).toBe(
       "ready-for-model",

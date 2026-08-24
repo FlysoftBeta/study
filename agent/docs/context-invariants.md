@@ -6,7 +6,7 @@
 
 1. 一个 Conversation 只有一个 root Turn；Turn 的 `parentTurnId` 创建后不可修改。
 2. Turn tree 只表达用户语义。Reminder、Steer、Compaction、Model/Tool Call 和 Execution Branch 不会创建或改写 Turn parent。
-3. 一个 Turn 的当前选择最多是一个 Run，一个 Run 的当前选择最多是一个 Execution Branch。重新选择是覆盖 selected ID 并追加 `SelectionAuditEvent`，不会删除旧 Run/Branch。
+3. 一个 Turn 的当前选择最多是一个 Run，一个 Run 的当前选择最多是一个 Execution Branch。active Run 重新选择会覆盖 selected ID 并追加 `SelectionAuditEvent`，不会删除旧 Run/Branch；terminal Run 的 selected ID 冻结，同 ID 重复选择幂等。
 4. child Turn 只能继承 parent Turn 显式 selected Run 的显式 selected Branch。不能以“最新”或“最后写入”猜测。
 
 ## Context Revision
@@ -38,6 +38,8 @@
 5. Branch state 必须精确描述 cursor Context：tool-pending 集合等于全部 unresolved Call，tool-running 指向其中一个 unresolved Call，其余稳定状态不得含 unresolved Call，model-streaming 必须指向以当前 cursor 为精确输入的 started ModelCall。
 6. completed ModelCall 保存自身精确的 output Revision 和 completion Safe Point。Continuation 仅在同一 Branch cursor 精确停在该 output Revision 时复用。
 7. Provider failure/cancellation 在没有输出提交时不移动 cursor，并把 Branch 恢复到 ready-for-model；重启恢复必须由调用方显式触发。
+8. completed Run 必须选择属于自己的 completed Branch；failed Run 若有 selected Branch，该 Branch 必须 failed。选择 completed/failed Branch 会同步终结 active Run，selected Branch 自身完成/失败也会同步终结 Run。
+9. completed、failed、cancelled Run 不允许换选或继续执行 Branch。Run 与 ModelCall 仅在 cancelled 状态允许非空 `cancellationReason`，原因一旦终结写入便不可修改。
 
 ## Safe Point 与 Steer
 
@@ -45,7 +47,7 @@
 2. Safe Point Context 必须能够完整验证；tool-pending 点允许未完成 Call，但 Runtime 明确记录待处理 IDs。
 3. queued Steer 不立即改写 Context。它只能在 before-model-call、完整 model output、完整 tool result 或 paused 边界应用。
 4. Steer 遇到尚未执行 Tool Call 时，必须先以 synthetic cancelled Observation/Result 闭合所有 Call；遇到已运行工具时，必须等待真实结果。
-5. 一个 Steer 只对应一个 applied Safe Point 和一个 Steer Block。状态与 Block 在同一 Editor transaction 中建立；再次处理为幂等。
+5. 一个 Steer 只对应一个 applied Safe Point 和一个 Steer Block。queued→applied、Block、Revision 与 Branch cursor 必须在同一 Store transaction 中提交；applied Block 所在 Revision 必须位于目标 Branch 当前 lineage，再次处理为幂等。
 
 ## Reminder
 
@@ -55,6 +57,8 @@
 4. Sticky Reminder 在后继 Context 中保留，不重复插入。
 5. Delivery 记录必须能关联 Reminder、Branch、insert Revision、消费 ModelCall、ordinal 和可选 expiry Revision。
 6. 当前 Run-level Reminder 由第一个符合 trigger 的 Branch 消费；sticky 只沿该 Branch 的 Context 后继传播，不回填既有 sibling Branch。
+7. due 必须在持有最新 snapshot 的写 transaction 内重算。scheduled→active、deliveryCount、Block/Revision/Delivery 与消费 Branch cursor 原子提交；失败后 Reminder 仍 scheduled 且没有可见 Delivery。
+8. 每个 Delivery 的 inserted Revision 必须位于其 Branch 当前 lineage，Reminder `deliveryCount` 必须等于持久化 Delivery 数量。
 
 ## Store
 
@@ -64,3 +68,5 @@
 4. Store update 在运行时比较旧实体并拒绝修改不可变字段；`readonly` 类型不是持久化不变量的唯一防线。
 5. Turn parent、ExecutionBranch parent、selection owner、SafePoint lineage 和 applied Steer owner 必须通过完整快照验证。
 6. 每个会推进 Branch cursor/state 的高层操作按 Branch ID 串行，并用 expected cursor/state 做最终 compare-and-swap。Provider 等待不持有 Branch lock。
+7. Steer/Reminder 的 transaction-scoped Editor mutation 不得调用 `store.transaction()`；外层 Executor transaction 是 intervention 状态与 cursor 的唯一提交边界。
+8. 完整 snapshot validator 独立验证 Run/selected Branch 终态、cancellation metadata，以及 Steer/Reminder delivery lineage，不能依赖 facade 已按正确顺序调用。

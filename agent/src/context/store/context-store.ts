@@ -13,7 +13,7 @@ import type { ToolObservation } from "../model/tool-observation.js";
 
 /** Serialized adapter state. Domain services never depend on this physical layout. */
 export interface ContextStoreSnapshot {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 2;
   readonly conversations: readonly Conversation[];
   readonly turns: readonly Turn[];
   readonly blocks: readonly ContextBlock[];
@@ -140,7 +140,7 @@ export interface ContextStore {
 /** Creates a new schema-valid empty persistence snapshot. */
 export function emptyStoreSnapshot(): ContextStoreSnapshot {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     conversations: [],
     turns: [],
     blocks: [],

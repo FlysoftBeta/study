@@ -157,4 +157,28 @@ describe("Store update and graph invariants", () => {
       }),
     ).rejects.toBeInstanceOf(StoreConflictError);
   });
+
+  it("rejects terminal Run snapshots whose selected Branch has the wrong state", async () => {
+    const data = await fixture();
+    await expectRolledBack(data.store, () =>
+      data.store.transaction(async (tx) => {
+        tx.updateRun({
+          ...data.first.run,
+          status: "completed",
+          selectedBranchId: data.first.rootBranch.id,
+          completedAt: 10,
+        });
+      }),
+    );
+    await expectRolledBack(data.store, () =>
+      data.store.transaction(async (tx) => {
+        tx.updateRun({
+          ...data.first.run,
+          status: "failed",
+          selectedBranchId: data.first.rootBranch.id,
+          completedAt: 10,
+        });
+      }),
+    );
+  });
 });

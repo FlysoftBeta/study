@@ -1,14 +1,22 @@
-import { mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ContextEngine,
+  InMemoryContextStore,
   JsonContextStore,
   MonotonicIdGenerator,
   ScriptedModelProvider,
 } from "../src/index.js";
-import { TestClock } from "./helpers.js";
+import { startedRoot, TestClock } from "./helpers.js";
 
 const temporaryDirectories: string[] = [];
 afterEach(async () => {
@@ -20,6 +28,63 @@ afterEach(async () => {
 });
 
 describe("JsonContextStore", () => {
+  it("explicitly migrates schemaVersion 1 snapshots to version 2", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "context-migration-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const sourceStore = new InMemoryContextStore();
+    const sourceEngine = new ContextEngine({
+      store: sourceStore,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const root = await startedRoot(sourceEngine);
+    const prepared = await sourceEngine.prepareModelCall(root.branchId);
+    await sourceEngine.cancelRun({
+      runId: root.runId,
+      reason: "not representable in v1",
+    });
+    const current = await sourceStore.exportSnapshot();
+    const legacyRuns = current.runs.map((run) => {
+      const { cancellationReason, ...legacyRun } = run;
+      void cancellationReason;
+      return legacyRun;
+    });
+    const legacyModelCalls = current.modelCalls.map((call) => {
+      const { cancellationReason, ...legacyCall } = call;
+      void cancellationReason;
+      return legacyCall;
+    });
+    await writeFile(
+      file,
+      JSON.stringify({
+        ...current,
+        schemaVersion: 1,
+        runs: legacyRuns,
+        modelCalls: legacyModelCalls,
+      }),
+      "utf8",
+    );
+    const migratedStore = await JsonContextStore.open(file);
+    const engine = new ContextEngine({
+      store: migratedStore,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const migrated = await engine.getRunGraph(root.runId);
+    expect(migrated.run.cancellationReason).toContain("schemaVersion 1");
+    expect(
+      migrated.modelCalls.find((call) => call.id === prepared.modelCall.id)
+        ?.cancellationReason,
+    ).toContain("schemaVersion 1");
+    await migratedStore.transaction(async () => undefined);
+
+    const saved = JSON.parse(await readFile(file, "utf8")) as {
+      readonly schemaVersion?: unknown;
+    };
+    expect(saved.schemaVersion).toBe(2);
+  });
+
   it("keeps the last complete snapshot when a later atomic write fails", async () => {
     const directory = await mkdtemp(join(tmpdir(), "context-engine-failure-"));
     temporaryDirectories.push(directory);
@@ -141,5 +206,48 @@ describe("JsonContextStore", () => {
     expect(
       (await reopened.getObservation(resultBlock.observationId)).resultKind,
     ).toBe("cancelled");
+  });
+
+  it("retains Model Call and Run cancellation reasons after reopen", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "context-cancellation-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const engine = new ContextEngine({
+      store: await JsonContextStore.open(file),
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const conversation = await engine.createConversation({
+      mode: "interactive",
+      systemInstructions: ["Persist cancellations."],
+    });
+    const turn = await engine.createTurn({
+      conversationId: conversation.id,
+      parentTurnId: null,
+      userContent: "start",
+    });
+    const { run, rootBranch } = await engine.startRun({ turnId: turn.id });
+    const prepared = await engine.prepareModelCall(rootBranch.id);
+    await engine.cancelModelCall({
+      modelCallId: prepared.modelCall.id,
+      reason: "provider request aborted",
+    });
+    await engine.cancelRun({ runId: run.id, reason: "user stopped run" });
+
+    const reopened = new ContextEngine({
+      store: await JsonContextStore.open(file),
+    });
+    const graph = await reopened.getRunGraph(run.id);
+    expect(graph.run).toMatchObject({
+      status: "cancelled",
+      cancellationReason: "user stopped run",
+    });
+    expect(graph.modelCalls).toContainEqual(
+      expect.objectContaining({
+        id: prepared.modelCall.id,
+        status: "cancelled",
+        cancellationReason: "provider request aborted",
+      }),
+    );
   });
 });

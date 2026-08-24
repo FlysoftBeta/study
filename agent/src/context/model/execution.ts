@@ -28,6 +28,7 @@ export interface Run {
   readonly status:
     "created" | "running" | "paused" | "completed" | "failed" | "cancelled";
   readonly selectedBranchId: ExecutionBranchId | null;
+  readonly cancellationReason: string | null;
   readonly createdAt: number;
   readonly completedAt: number | null;
 }
@@ -75,6 +76,7 @@ export interface ModelCall {
   readonly deliveredReminderIds: readonly string[];
   readonly outputSignature: string | null;
   readonly failure: SerializedError | null;
+  readonly cancellationReason: string | null;
   readonly outputContextRevisionId: ContextRevisionId | null;
   readonly completionSafePointId: SafePointId | null;
   readonly startedAt: number;

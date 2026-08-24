@@ -62,7 +62,7 @@ const current = await engine.getContextRevision(
   committed.branch.contextRevisionId,
 );
 // 调用方选择一个完整、连续、不会破坏 tool pairing 的历史区间。
-const compacted = await engine.compactBranch({
+const result = await engine.compactBranch({
   branchId: committed.branch.id,
   range: {
     fromBlockId: current.blockIds[1]!,
@@ -71,10 +71,15 @@ const compacted = await engine.compactBranch({
   summary: { content: "用户要求分析文件；历史执行已定位未校验输入。" },
 });
 
-if (compacted.operation.kind === "compaction") {
-  console.log(compacted.operation.removedBlockIds); // 精确 covered IDs
-  console.log(await engine.getBlock(compacted.operation.summaryBlockId));
+if (result.compactionRevision.operation.kind === "compaction") {
+  console.log(result.compactionRevision.operation.removedBlockIds);
+  console.log(
+    await engine.getBlock(result.compactionRevision.operation.summaryBlockId),
+  );
 }
+console.log(result.currentRevision); // 包含 after-compaction Reminder 的最终 cursor
+console.log(result.branch);
+console.log(result.deliveredReminderIds);
 ```
 
 包含 system/developer instruction 的 range 或留下孤立 Tool Result 的 range 会失败。旧 Revision 仍可通过其 ID 读取。
@@ -204,4 +209,4 @@ const reopened = new ContextEngine({
 console.log(await reopened.getRunGraph(run.id));
 ```
 
-每个成功 transaction 都持久化完整 schemaVersion 1 快照。这个 adapter 面向单进程嵌入使用。
+每个成功 transaction 都持久化完整 schemaVersion 2 快照。v1 文件会在打开时显式迁移；旧 cancelled 记录因原 schema 没有原因字段，会使用固定的“原因不可用”迁移值。这个 adapter 面向单进程嵌入使用。

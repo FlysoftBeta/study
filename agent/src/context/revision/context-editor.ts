@@ -26,9 +26,12 @@ import type {
   ObservationId,
   ToolCallId,
 } from "../model/ids.js";
-import type { ReminderDelivery } from "../model/reminder.js";
+import type { Reminder, ReminderDelivery } from "../model/reminder.js";
 import type { ContextStore, ContextStoreTx } from "../store/context-store.js";
-import { requestFingerprint } from "../tool/request-fingerprint.js";
+import {
+  canonicalJson,
+  requestFingerprint,
+} from "../tool/request-fingerprint.js";
 import { AnchorResolver } from "./anchor-resolver.js";
 import {
   assertCompactionPreservesToolTransactions,
@@ -128,105 +131,147 @@ export class ContextEditor {
     });
   }
 
-  /** Creates Reminder Blocks, delivery audits, and the injected Revision atomically. */
-  public async deliverReminders(input: {
-    readonly baseRevisionId: ContextRevisionId;
-    readonly branchId: ExecutionBranchId;
-    readonly anchor: ContextAnchor;
-    readonly reminderIds: readonly string[];
-  }): Promise<{
+  /**
+   * Creates Reminder Blocks, delivery audits, and injected Revisions in an
+   * existing transaction. The caller must advance the Branch cursor before
+   * committing that same transaction: otherwise mutable delivery state could
+   * become visible before the Branch can reach the injection.
+   */
+  public deliverRemindersInTransaction(
+    tx: ContextStoreTx,
+    input: {
+      readonly baseRevisionId: ContextRevisionId;
+      readonly branchId: ExecutionBranchId;
+      readonly reminderIds: readonly string[];
+    },
+  ): {
     readonly revision: ContextRevision;
     readonly deliveries: readonly ReminderDelivery[];
-  }> {
-    return this.store.transaction(async (tx) => {
-      const base = tx.getRevision(input.baseRevisionId);
-      if (base === undefined)
-        throw new ContextNotFoundError(input.baseRevisionId);
-      const branch = tx.getBranch(input.branchId);
-      if (branch === undefined || branch.contextRevisionId !== base.id) {
+  } {
+    const base = tx.getRevision(input.baseRevisionId);
+    if (base === undefined)
+      throw new ContextNotFoundError(input.baseRevisionId);
+    const branch = tx.getBranch(input.branchId);
+    if (branch === undefined || branch.contextRevisionId !== base.id) {
+      throw new ContextInvariantError(
+        "Reminder delivery requires the Branch's current base Revision.",
+        {
+          branchId: input.branchId,
+          baseRevisionId: base.id,
+        },
+      );
+    }
+    const reminders = input.reminderIds.map((id) => {
+      const reminder = tx.getReminder(id);
+      if (
+        reminder === undefined ||
+        reminder.runId !== branch.runId ||
+        reminder.status !== "scheduled"
+      ) {
         throw new ContextInvariantError(
-          "Reminder delivery requires the Branch's current base Revision.",
+          "Reminder is not scheduled for the target Branch's Run.",
           {
-            branchId: input.branchId,
-            baseRevisionId: base.id,
+            reminderId: id,
+            branchId: branch.id,
           },
         );
       }
+      return reminder;
+    });
+
+    // Allocate Blocks in scheduler order even when different placements require
+    // separate Revisions. This preserves authority/createdAt/ID ordering.
+    const blocks = this.createBlocks(
+      tx,
+      reminders.map((reminder) => ({
+        kind: "reminder",
+        reminderId: reminder.id,
+        authority: reminder.authority,
+        content: reminder.content,
+        origin: { kind: "reminder-delivery" },
+      })),
+    );
+    const grouped = new Map<
+      string,
+      {
+        readonly anchor: ContextAnchor;
+        readonly entries: Array<{
+          readonly reminder: Reminder;
+          readonly blockId: ContextBlockId;
+        }>;
+      }
+    >();
+    reminders.forEach((reminder, index) => {
+      const block = blocks[index];
+      if (block === undefined) {
+        throw new ContextInvariantError(
+          "Reminder delivery is missing its injected Block.",
+          { reminderId: reminder.id },
+        );
+      }
+      const key = canonicalJson(reminder.placement);
+      const group = grouped.get(key) ?? {
+        anchor: reminder.placement,
+        entries: [],
+      };
+      group.entries.push({ reminder, blockId: block.id });
+      grouped.set(key, group);
+    });
+
+    let current = base;
+    const deliveriesByReminderId = new Map<string, ReminderDelivery>();
+    for (const group of grouped.values()) {
       const index = this.anchors.resolveAnchor(
-        base.blockIds,
-        this.blocks(tx, base),
-        input.anchor,
+        current.blockIds,
+        this.blocks(tx, current),
+        group.anchor,
       );
-      const reminders = input.reminderIds.map((id) => {
-        const reminder = tx.getReminder(id);
-        if (
-          reminder === undefined ||
-          reminder.runId !== branch.runId ||
-          reminder.status !== "scheduled"
-        ) {
-          throw new ContextInvariantError(
-            "Reminder is not scheduled for the target Branch's Run.",
-            {
-              reminderId: id,
-              branchId: branch.id,
-            },
-          );
-        }
-        return reminder;
-      });
-      const blocks = this.createBlocks(
-        tx,
-        reminders.map((reminder) => ({
-          kind: "reminder",
-          reminderId: reminder.id,
-          authority: reminder.authority,
-          content: reminder.content,
-          origin: { kind: "reminder-delivery" },
-        })),
-      );
-      const insertedBlockIds = blocks.map((block) => block.id);
+      const insertedBlockIds = group.entries.map((entry) => entry.blockId);
       const revision = this.newRevision(
-        base.id,
+        current.id,
         [
-          ...base.blockIds.slice(0, index),
+          ...current.blockIds.slice(0, index),
           ...insertedBlockIds,
-          ...base.blockIds.slice(index),
+          ...current.blockIds.slice(index),
         ],
-        { kind: "insert", anchor: input.anchor, insertedBlockIds },
+        { kind: "insert", anchor: group.anchor, insertedBlockIds },
       );
-      const deliveries = reminders.map((reminder, index): ReminderDelivery => {
-        const blockId = insertedBlockIds[index];
-        if (blockId === undefined) {
-          throw new ContextInvariantError(
-            "Reminder delivery is missing its injected Block.",
-            {
-              reminderId: reminder.id,
-            },
-          );
-        }
+      for (const entry of group.entries) {
         tx.updateReminder({
-          ...reminder,
+          ...entry.reminder,
           status: "active",
-          deliveryCount: reminder.deliveryCount + 1,
+          deliveryCount: entry.reminder.deliveryCount + 1,
         });
         const delivery: ReminderDelivery = {
           id: this.ids.next("delivery"),
-          reminderId: reminder.id,
+          reminderId: entry.reminder.id,
           branchId: branch.id,
-          blockId,
+          blockId: entry.blockId,
           insertedRevisionId: revision.id,
           modelCallId: null,
-          ordinal: reminder.deliveryCount + 1,
+          ordinal: entry.reminder.deliveryCount + 1,
           expiredRevisionId: null,
           createdAt: this.clock.now(),
         };
         tx.insertReminderDelivery(delivery);
-        return delivery;
-      });
-      this.validator.validateTransition(tx, base, revision);
+        deliveriesByReminderId.set(entry.reminder.id, delivery);
+      }
+      this.validator.validateTransition(tx, current, revision);
       tx.insertRevision(revision);
-      return { revision, deliveries };
+      current = revision;
+    }
+
+    const deliveries = reminders.map((reminder): ReminderDelivery => {
+      const delivery = deliveriesByReminderId.get(reminder.id);
+      if (delivery === undefined) {
+        throw new ContextInvariantError(
+          "Reminder delivery audit creation failed.",
+          { reminderId: reminder.id },
+        );
+      }
+      return delivery;
     });
+    return { revision: current, deliveries };
   }
 
   /** Replaces an inclusive range without allowing intervention or authority bypass. */
@@ -444,79 +489,83 @@ export class ContextEditor {
     });
   }
 
-  /** Atomically marks a queued Steer applied and creates its single insertion Revision. */
-  public async applySteer(input: {
-    readonly baseRevisionId: ContextRevisionId;
-    readonly steerId: string;
-    readonly safePointId: string;
-  }): Promise<ContextRevision> {
-    return this.store.transaction(async (tx) => {
-      const base = tx.getRevision(input.baseRevisionId);
-      if (base === undefined)
-        throw new ContextNotFoundError(input.baseRevisionId);
-      const steer = tx.getSteer(input.steerId);
-      const safePoint = tx.getSafePoint(input.safePointId);
-      if (steer === undefined || safePoint === undefined) {
-        throw new ContextInvariantError(
-          "Steer application requires real Steer and Safe Point entities.",
-          {
-            steerId: input.steerId,
-            safePointId: input.safePointId,
-          },
-        );
-      }
-      if (steer.status === "applied") {
-        const existingBlock = base.blockIds
-          .map((id) => tx.getBlock(id))
-          .find(
-            (block) => block?.kind === "steer" && block.steerId === steer.id,
-          );
-        if (existingBlock !== undefined) return base;
-        throw new ContextInvariantError(
-          "Applied Steer is not present in the supplied base Context.",
-          {
-            steerId: steer.id,
-          },
-        );
-      }
-      if (
-        steer.status !== "queued" ||
-        safePoint.branchId !== steer.targetBranchId ||
-        safePoint.runId !== steer.runId
-      ) {
-        throw new ContextInvariantError(
-          "Steer and Safe Point do not belong to the same active branch.",
-          {
-            steerId: steer.id,
-            safePointId: safePoint.id,
-          },
-        );
-      }
-      tx.updateSteer({
-        ...steer,
-        status: "applied",
-        appliedAt: this.clock.now(),
-        appliedAtSafePointId: safePoint.id,
-      });
-      const [block] = this.createBlocks(tx, [
+  /**
+   * Applies one Steer inside the caller's transaction. The caller must advance
+   * the target Branch cursor in that transaction so an applied Steer can never
+   * become durable while its instruction Revision remains unreachable.
+   */
+  public applySteerInTransaction(
+    tx: ContextStoreTx,
+    input: {
+      readonly baseRevisionId: ContextRevisionId;
+      readonly steerId: string;
+      readonly safePointId: string;
+    },
+  ): ContextRevision {
+    const base = tx.getRevision(input.baseRevisionId);
+    if (base === undefined)
+      throw new ContextNotFoundError(input.baseRevisionId);
+    const steer = tx.getSteer(input.steerId);
+    const safePoint = tx.getSafePoint(input.safePointId);
+    if (steer === undefined || safePoint === undefined) {
+      throw new ContextInvariantError(
+        "Steer application requires real Steer and Safe Point entities.",
         {
-          kind: "steer",
-          steerId: steer.id,
-          content: steer.content,
-          origin: { kind: "applied-steer", safePointId: safePoint.id },
+          steerId: input.steerId,
+          safePointId: input.safePointId,
         },
-      ]);
-      if (block === undefined)
-        throw new ContextInvariantError("Steer Block creation failed.");
-      const revision = this.newRevision(base.id, [...base.blockIds, block.id], {
-        kind: "insert",
-        anchor: { kind: "tail" },
-        insertedBlockIds: [block.id],
-      });
-      this.validator.validateTransition(tx, base, revision);
-      tx.insertRevision(revision);
-      return revision;
+      );
+    }
+    const branch = tx.getBranch(steer.targetBranchId);
+    if (branch === undefined || branch.contextRevisionId !== base.id) {
+      throw new ContextInvariantError(
+        "Steer application requires the target Branch's current base Revision.",
+        {
+          steerId: steer.id,
+          branchId: steer.targetBranchId,
+          baseRevisionId: base.id,
+        },
+      );
+    }
+    if (
+      steer.status !== "queued" ||
+      branch.runId !== steer.runId ||
+      safePoint.branchId !== branch.id ||
+      safePoint.runId !== branch.runId
+    ) {
+      throw new ContextInvariantError(
+        "Queued Steer and Safe Point must belong to the same Branch and Run.",
+        {
+          steerId: steer.id,
+          safePointId: safePoint.id,
+        },
+      );
+    }
+    tx.updateSteer({
+      ...steer,
+      status: "applied",
+      appliedAt: this.clock.now(),
+      appliedAtSafePointId: safePoint.id,
     });
+    const [block] = this.createBlocks(tx, [
+      {
+        kind: "steer",
+        steerId: steer.id,
+        content: steer.content,
+        origin: { kind: "applied-steer", safePointId: safePoint.id },
+      },
+    ]);
+    if (block === undefined) {
+      throw new ContextInvariantError("Steer Block creation failed.");
+    }
+    const revision = this.newRevision(base.id, [...base.blockIds, block.id], {
+      kind: "insert",
+      anchor: { kind: "tail" },
+      insertedBlockIds: [block.id],
+    });
+    this.validator.validateTransition(tx, base, revision);
+    tx.insertRevision(revision);
+    return revision;
   }
 
   private async transform(

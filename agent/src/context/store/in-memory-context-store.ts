@@ -334,6 +334,38 @@ class SnapshotTransaction extends SnapshotView implements ContextStoreTx {
         "completedAt cannot change once assigned",
       );
     }
+    if (
+      (previous.status === "completed" ||
+        previous.status === "failed" ||
+        previous.status === "cancelled") &&
+      previous.selectedBranchId !== value.selectedBranchId
+    ) {
+      throw new StoreConflictError(
+        "run",
+        value.id,
+        "selectedBranchId cannot change after Run termination",
+      );
+    }
+    if (
+      (value.status === "cancelled") !==
+      (value.cancellationReason !== null)
+    ) {
+      throw new StoreConflictError(
+        "run",
+        value.id,
+        "cancellationReason must be present exactly for cancelled status",
+      );
+    }
+    if (
+      previous.cancellationReason !== null &&
+      previous.cancellationReason !== value.cancellationReason
+    ) {
+      throw new StoreConflictError(
+        "run",
+        value.id,
+        "cancellationReason cannot change once assigned",
+      );
+    }
     update(this.snapshot.runs, value, "run");
   }
   public insertBranch(value: ExecutionBranch): void {
@@ -388,6 +420,26 @@ class SnapshotTransaction extends SnapshotView implements ContextStoreTx {
         cancelled: [],
       },
     );
+    if (
+      (value.status === "cancelled") !==
+      (value.cancellationReason !== null)
+    ) {
+      throw new StoreConflictError(
+        "model call",
+        value.id,
+        "cancellationReason must be present exactly for cancelled status",
+      );
+    }
+    if (
+      previous.cancellationReason !== null &&
+      previous.cancellationReason !== value.cancellationReason
+    ) {
+      throw new StoreConflictError(
+        "model call",
+        value.id,
+        "cancellationReason cannot change once assigned",
+      );
+    }
     update(this.snapshot.modelCalls, value, "model call");
   }
   public insertObservation(value: ToolObservation): void {
@@ -502,6 +554,7 @@ function requireReference(condition: boolean, message: string): void {
 
 /** Verifies persisted cross-entity references before a snapshot becomes visible. */
 export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
+  requireReference(snapshot.schemaVersion === 2, "unsupported schema version");
   const ids = (values: readonly { readonly id: string }[]): Set<string> =>
     new Set(values.map((value) => value.id));
   const conversationIds = ids(snapshot.conversations);
@@ -688,6 +741,37 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
         branchesById.get(run.selectedBranchId)?.runId === run.id,
       "selected branch belongs to another run",
     );
+    const terminal =
+      run.status === "completed" ||
+      run.status === "failed" ||
+      run.status === "cancelled";
+    requireReference(
+      terminal === (run.completedAt !== null),
+      "run completion timestamp does not match terminal status",
+    );
+    requireReference(
+      run.status === "cancelled"
+        ? typeof run.cancellationReason === "string"
+        : run.cancellationReason === null,
+      "run cancellation reason does not match cancelled status",
+    );
+    const selectedBranch =
+      run.selectedBranchId === null
+        ? undefined
+        : branchesById.get(run.selectedBranchId);
+    if (run.status === "completed") {
+      requireReference(
+        selectedBranch?.runId === run.id &&
+          selectedBranch.state.kind === "completed",
+        "completed run must select its completed Branch",
+      );
+    }
+    if (run.status === "failed" && selectedBranch !== undefined) {
+      requireReference(
+        selectedBranch.state.kind === "failed",
+        "failed run cannot select a non-failed Branch",
+      );
+    }
   }
   for (const branch of snapshot.branches) {
     requireReference(runIds.has(branch.runId), "branch run missing");
@@ -744,6 +828,7 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     if (call.status === "started") {
       requireReference(
         call.failure === null &&
+          call.cancellationReason === null &&
           call.outputContextRevisionId === null &&
           call.completionSafePointId === null &&
           call.completedAt === null,
@@ -758,6 +843,7 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
             );
       requireReference(
         call.failure === null &&
+          call.cancellationReason === null &&
           call.outputContextRevisionId !== null &&
           point?.branchId === call.branchId &&
           point.runId === call.runId &&
@@ -768,6 +854,7 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     } else if (call.status === "failed") {
       requireReference(
         call.failure !== null &&
+          call.cancellationReason === null &&
           call.outputContextRevisionId === null &&
           call.completionSafePointId === null &&
           call.completedAt !== null,
@@ -776,6 +863,7 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     } else {
       requireReference(
         call.failure === null &&
+          typeof call.cancellationReason === "string" &&
           call.outputContextRevisionId === null &&
           call.completionSafePointId === null &&
           call.completedAt !== null,
@@ -797,6 +885,17 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
   }
   for (const reminder of snapshot.reminders) {
     requireReference(runIds.has(reminder.runId), "reminder run missing");
+    const deliveries = snapshot.reminderDeliveries.filter(
+      (delivery) => delivery.reminderId === reminder.id,
+    );
+    requireReference(
+      reminder.deliveryCount === deliveries.length,
+      "reminder deliveryCount does not match durable deliveries",
+    );
+    requireReference(
+      reminder.status !== "scheduled" || deliveries.length === 0,
+      "scheduled reminder already has a delivery",
+    );
   }
   for (const delivery of snapshot.reminderDeliveries) {
     requireReference(
@@ -833,6 +932,14 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
       "delivery block absent from revision",
     );
     requireReference(
+      branch !== undefined &&
+        revisionIsInLineage(
+          delivery.insertedRevisionId,
+          branch.contextRevisionId,
+        ),
+      "delivery revision is outside the consuming Branch lineage",
+    );
+    requireReference(
       delivery.modelCallId === null ||
         callsById.get(delivery.modelCallId)?.branchId === delivery.branchId,
       "delivery model call belongs to another branch",
@@ -858,12 +965,28 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
         : snapshot.safePoints.find(
             (point) => point.id === steer.appliedAtSafePointId,
           );
+    const steerBlocks = snapshot.blocks.filter(
+      (block) => block.kind === "steer" && block.steerId === steer.id,
+    );
+    const branch = branchesById.get(steer.targetBranchId);
+    const blockIsReachable = steerBlocks.some((block) =>
+      snapshot.revisions.some(
+        (revision) =>
+          revision.blockIds.includes(block.id) &&
+          branch !== undefined &&
+          revisionIsInLineage(revision.id, branch.contextRevisionId),
+      ),
+    );
     requireReference(
       steer.status === "applied"
         ? steer.appliedAt !== null &&
             appliedPoint?.branchId === steer.targetBranchId &&
-            appliedPoint.runId === steer.runId
-        : steer.appliedAt === null && steer.appliedAtSafePointId === null,
+            appliedPoint.runId === steer.runId &&
+            steerBlocks.length === 1 &&
+            blockIsReachable
+        : steer.appliedAt === null &&
+            steer.appliedAtSafePointId === null &&
+            steerBlocks.length === 0,
       "steer application metadata does not match its Branch and Run",
     );
   }

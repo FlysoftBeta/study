@@ -28,7 +28,6 @@ import type {
   RunId,
   ToolCallId,
 } from "../model/ids.js";
-import type { Reminder } from "../model/reminder.js";
 import type { SafePoint, Steer } from "../model/steer.js";
 import type { ModelProvider } from "../provider/model-provider.js";
 import type {
@@ -138,6 +137,7 @@ export class RunExecutor {
         deliveredReminderIds,
         outputSignature: null,
         failure: null,
+        cancellationReason: null,
         outputContextRevisionId: null,
         completionSafePointId: null,
         startedAt,
@@ -280,6 +280,13 @@ export class RunExecutor {
   }): Promise<ExecutionBranch> {
     const existing = await this.requireModelCall(input.modelCallId);
     if (existing.status === "cancelled") {
+      if (existing.cancellationReason !== input.reason) {
+        throw new StoreConflictError(
+          "model call",
+          existing.id,
+          "a different cancellation reason is already recorded",
+        );
+      }
       return this.requireBranch(existing.branchId);
     }
     if (existing.status !== "started") {
@@ -301,10 +308,10 @@ export class RunExecutor {
         existing.branchId,
       );
       this.assertActiveModelCall(call, branch);
-      void input.reason;
       tx.updateModelCall({
         ...call,
         status: "cancelled",
+        cancellationReason: input.reason,
         completedAt: this.clock.now(),
       });
       const recovered = {
@@ -984,11 +991,29 @@ export class RunExecutor {
         .map((branch) => branch.id)
         .sort(),
     }));
-    if (data.run.status === "cancelled") return data.run;
+    if (data.run.status === "cancelled") {
+      if (data.run.cancellationReason !== input.reason) {
+        throw new StoreConflictError(
+          "run",
+          data.run.id,
+          "a different cancellation reason is already recorded",
+        );
+      }
+      return data.run;
+    }
     return this.runExclusiveBranches(data.branchIds, async () =>
       this.store.transaction(async (tx) => {
         const run = requireEntity(tx.getRun(input.runId), "run", input.runId);
-        if (run.status === "cancelled") return run;
+        if (run.status === "cancelled") {
+          if (run.cancellationReason !== input.reason) {
+            throw new StoreConflictError(
+              "run",
+              run.id,
+              "a different cancellation reason is already recorded",
+            );
+          }
+          return run;
+        }
         if (run.status === "completed" || run.status === "failed") {
           throw new StoreConflictError(
             "run",
@@ -996,7 +1021,6 @@ export class RunExecutor {
             `status is ${run.status}`,
           );
         }
-        void input.reason;
         for (const branch of tx.listBranchesByRun(run.id)) {
           if (branch.state.kind !== "model-streaming") continue;
           const call = requireEntity(
@@ -1008,6 +1032,7 @@ export class RunExecutor {
           tx.updateModelCall({
             ...call,
             status: "cancelled",
+            cancellationReason: input.reason,
             completedAt: this.clock.now(),
           });
           tx.updateBranch({
@@ -1018,6 +1043,7 @@ export class RunExecutor {
         const cancelled: Run = {
           ...run,
           status: "cancelled",
+          cancellationReason: input.reason,
           completedAt: this.clock.now(),
         };
         tx.updateRun(cancelled);
@@ -1103,11 +1129,6 @@ export class RunExecutor {
       ) {
         return branch;
       }
-      const revision = await this.editor.applySteer({
-        baseRevisionId: branch.contextRevisionId,
-        steerId: steer.id,
-        safePointId: safePoint.id,
-      });
       branch = await this.store.transaction(async (tx) => {
         const current = requireEntity(
           tx.getBranch(branch.id),
@@ -1115,6 +1136,31 @@ export class RunExecutor {
           branch.id,
         );
         this.assertExpectedBranch(current, branch, "Steer application");
+        this.assertRunActive(tx, current, "Steer application");
+        if (
+          current.state.kind === "model-streaming" ||
+          current.state.kind === "tool-running"
+        ) {
+          throw new InvalidRunStateTransitionError(
+            current.state.kind,
+            "steer-applied",
+          );
+        }
+        const queued = requireEntity(tx.getSteer(steer.id), "steer", steer.id);
+        if (queued.status !== "queued") {
+          throw new StoreConflictError(
+            "steer",
+            queued.id,
+            `status is ${queued.status}`,
+          );
+        }
+        // The Steer status, its immutable instruction Revision, and the cursor
+        // must commit together; splitting them can permanently hide user input.
+        const revision = this.editor.applySteerInTransaction(tx, {
+          baseRevisionId: current.contextRevisionId,
+          steerId: queued.id,
+          safePointId: safePoint.id,
+        });
         const next = {
           ...current,
           contextRevisionId: revision.id,
@@ -1135,36 +1181,50 @@ export class RunExecutor {
     event: ReminderRuntimeEvent,
     deliveredReminderIds?: ReminderId[],
   ): Promise<ExecutionBranch> {
-    let branch = await this.requireBranch(branchId);
-    const due = await this.store.read(async (view) =>
-      this.reminders.due(view.listRemindersByRun(branch.runId), event),
-    );
-    const grouped = new Map<string, Reminder[]>();
-    for (const reminder of due) {
-      const key = canonicalJson(reminder.placement);
-      const group = grouped.get(key) ?? [];
-      group.push(reminder);
-      grouped.set(key, group);
-    }
-    for (const group of grouped.values()) {
-      const delivered = await this.editor.deliverReminders({
-        baseRevisionId: branch.contextRevisionId,
-        branchId: branch.id,
-        anchor: group[0]?.placement ?? { kind: "tail" },
-        reminderIds: group.map((reminder) => reminder.id),
-      });
-      deliveredReminderIds?.push(
-        ...delivered.deliveries.map((delivery) => delivery.reminderId),
+    const expected = await this.requireBranch(branchId);
+    const result = await this.store.transaction(async (tx) => {
+      const current = requireEntity(tx.getBranch(branchId), "branch", branchId);
+      this.assertExpectedBranch(current, expected, "Reminder delivery");
+      this.assertRunActive(tx, current, "Reminder delivery");
+      if (
+        current.state.kind === "model-streaming" ||
+        current.state.kind === "tool-running"
+      ) {
+        throw new InvalidRunStateTransitionError(
+          current.state.kind,
+          "reminder-delivery",
+        );
+      }
+      // Recompute inside the write transaction: a Run-level Reminder is consumed
+      // by exactly the first Branch whose matching trigger commits.
+      const due = this.reminders.due(
+        tx.listRemindersByRun(current.runId),
+        event,
       );
-      branch = await this.advanceBranch({
-        branchId: branch.id,
-        expectedContextRevisionId: branch.contextRevisionId,
-        expectedState: branch.state,
-        nextContextRevisionId: delivered.revision.id,
-        nextState: branch.state,
+      if (due.length === 0) {
+        return { branch: current, reminderIds: [] as ReminderId[] };
+      }
+      // Delivery metadata and Branch visibility are one atomic fact. Adapter
+      // persistence failure must leave every Reminder scheduled and retryable.
+      const delivered = this.editor.deliverRemindersInTransaction(tx, {
+        baseRevisionId: current.contextRevisionId,
+        branchId: current.id,
+        reminderIds: due.map((reminder) => reminder.id),
       });
-    }
-    return branch;
+      const next = {
+        ...current,
+        contextRevisionId: delivered.revision.id,
+      };
+      tx.updateBranch(next);
+      return {
+        branch: next,
+        reminderIds: delivered.deliveries.map(
+          (delivery) => delivery.reminderId,
+        ),
+      };
+    });
+    deliveredReminderIds?.push(...result.reminderIds);
+    return result.branch;
   }
 
   private async createSafePoint(

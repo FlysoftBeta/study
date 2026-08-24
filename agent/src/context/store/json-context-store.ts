@@ -1,12 +1,27 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ContextInvariantError } from "../errors.js";
+import type { ModelCall, Run } from "../model/execution.js";
 import type { ContextStoreSnapshot } from "./context-store.js";
 import { emptyStoreSnapshot } from "./context-store.js";
 import {
   InMemoryContextStore,
   validateStoreSnapshot,
 } from "./in-memory-context-store.js";
+
+type LegacyRun = Omit<Run, "cancellationReason">;
+type LegacyModelCall = Omit<ModelCall, "cancellationReason">;
+type LegacyContextStoreSnapshot = Omit<
+  ContextStoreSnapshot,
+  "schemaVersion" | "runs" | "modelCalls"
+> & {
+  readonly schemaVersion: 1;
+  readonly runs: readonly LegacyRun[];
+  readonly modelCalls: readonly LegacyModelCall[];
+};
+
+const LEGACY_CANCELLATION_REASON =
+  "Cancellation reason unavailable in schemaVersion 1 snapshot.";
 
 function parseSnapshot(value: unknown): ContextStoreSnapshot {
   if (
@@ -21,7 +36,7 @@ function parseSnapshot(value: unknown): ContextStoreSnapshot {
   const candidate = value as Partial<
     Record<keyof ContextStoreSnapshot, unknown>
   >;
-  if (candidate.schemaVersion !== 1) {
+  if (candidate.schemaVersion !== 1 && candidate.schemaVersion !== 2) {
     throw new ContextInvariantError("Unsupported JSON store schema version.", {
       schemaVersion: candidate.schemaVersion,
     });
@@ -46,9 +61,32 @@ function parseSnapshot(value: unknown): ContextStoreSnapshot {
       "JSON store snapshot is missing an entity collection.",
     );
   }
-  const snapshot = candidate as unknown as ContextStoreSnapshot;
+  const snapshot =
+    candidate.schemaVersion === 1
+      ? migrateVersionOne(candidate as unknown as LegacyContextStoreSnapshot)
+      : (candidate as unknown as ContextStoreSnapshot);
   validateStoreSnapshot(snapshot);
   return snapshot;
+}
+
+/** Adds explicit cancellation metadata that schemaVersion 1 could not retain. */
+function migrateVersionOne(
+  snapshot: LegacyContextStoreSnapshot,
+): ContextStoreSnapshot {
+  return {
+    ...snapshot,
+    schemaVersion: 2,
+    runs: snapshot.runs.map((run): Run => ({
+      ...run,
+      cancellationReason:
+        run.status === "cancelled" ? LEGACY_CANCELLATION_REASON : null,
+    })),
+    modelCalls: snapshot.modelCalls.map((call): ModelCall => ({
+      ...call,
+      cancellationReason:
+        call.status === "cancelled" ? LEGACY_CANCELLATION_REASON : null,
+    })),
+  };
 }
 
 /** Single-process JSON adapter using temp-file plus atomic rename commits. */

@@ -2,6 +2,7 @@ import {
   ContextInvariantError,
   ContextNotFoundError,
   EntityNotFoundError,
+  StoreConflictError,
   UnsupportedOperationError,
 } from "../errors.js";
 import type { ContextBlock } from "../model/block.js";
@@ -264,6 +265,7 @@ export class ContextEngine {
       rootContextRevisionId: rootContext.id,
       status: "running",
       selectedBranchId: null,
+      cancellationReason: null,
       createdAt: this.clock.now(),
       completedAt: null,
     };
@@ -451,14 +453,45 @@ export class ContextEngine {
           input,
         );
       }
-      tx.updateRun({
+      const terminal =
+        run.status === "completed" ||
+        run.status === "failed" ||
+        run.status === "cancelled";
+      if (terminal) {
+        if (run.selectedBranchId === branch.id) return;
+        throw new StoreConflictError(
+          "run",
+          run.id,
+          `selectedBranchId is immutable while status is ${run.status}`,
+        );
+      }
+      if (run.status !== "running" && run.status !== "paused") {
+        throw new StoreConflictError(
+          "run",
+          run.id,
+          `Branch selection is unavailable while status is ${run.status}`,
+        );
+      }
+      const terminalStatus =
+        branch.state.kind === "completed"
+          ? "completed"
+          : branch.state.kind === "failed"
+            ? "failed"
+            : null;
+      const next: Run = {
         ...run,
         selectedBranchId: branch.id,
-        ...(branch.state.kind === "completed" &&
-        (run.status === "running" || run.status === "paused")
-          ? { status: "completed" as const, completedAt: this.clock.now() }
-          : {}),
-      });
+        ...(terminalStatus === null
+          ? {}
+          : { status: terminalStatus, completedAt: this.clock.now() }),
+      };
+      if (
+        run.selectedBranchId === next.selectedBranchId &&
+        run.status === next.status
+      ) {
+        return;
+      }
+      tx.updateRun(next);
       tx.insertSelectionEvent(
         this.selectionEvent(
           "branch-selected",
