@@ -91,6 +91,16 @@ export class ObservationMismatchError extends ContextEngineError {
   }
 }
 
+/** Provider returned a value that cannot be committed as a complete Model Output. */
+export class ProviderOutputValidationError extends ContextEngineError {
+  public constructor(
+    message: string,
+    details: Readonly<Record<string, unknown>> = {},
+  ) {
+    super("INVALID_PROVIDER_OUTPUT", message, details);
+  }
+}
+
 /** Steer application was requested outside a safe execution boundary. */
 export class UnsafeSteerApplicationError extends ContextEngineError {
   public constructor(branchId: string, state: string) {

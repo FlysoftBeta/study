@@ -338,6 +338,14 @@ export class ContextEngine {
     return this.executor.completeNextModelCall(branchId, signal);
   }
 
+  /** Executes a Model Call already persisted by prepareModelCall, retaining Engine-owned recovery. */
+  public async runPreparedModelCall(
+    modelCallId: ModelCallId,
+    signal?: AbortSignal,
+  ): Promise<CommitModelOutputResult> {
+    return this.executor.completePreparedModelCall(modelCallId, signal);
+  }
+
   /** Commits a complete Model Output; identical retries are idempotent. */
   public async commitModelOutput(input: {
     readonly modelCallId: ModelCallId;

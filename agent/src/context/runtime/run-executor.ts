@@ -2,6 +2,7 @@ import {
   ContextInvariantError,
   EntityNotFoundError,
   InvalidRunStateTransitionError,
+  ProviderOutputValidationError,
   StoreConflictError,
   ToolProtocolError,
 } from "../errors.js";
@@ -30,6 +31,7 @@ import type {
 } from "../model/ids.js";
 import type { SafePoint, Steer } from "../model/steer.js";
 import type { ModelProvider } from "../provider/model-provider.js";
+import { validateModelOutput } from "../provider/model-output-validator.js";
 import type {
   ModelOutput,
   PreparedModelCall,
@@ -176,29 +178,70 @@ export class RunExecutor {
     signal?: AbortSignal,
   ): Promise<CommitModelOutputResult> {
     const prepared = await this.prepareModelCall(branchId);
-    let output: ModelOutput;
+    return this.completePreparedModelCall(prepared.modelCall.id, signal);
+  }
+
+  /**
+   * Invokes the Provider for a Model Call just persisted by prepareModelCall.
+   * This split lets an outer process observer learn the durable ModelCall ID
+   * before network waiting starts without taking ownership of failure recovery.
+   */
+  public async completePreparedModelCall(
+    modelCallId: ModelCallId,
+    signal?: AbortSignal,
+  ): Promise<CommitModelOutputResult> {
+    const prepared = await this.store.read(async (view) => {
+      const call = requireEntity(
+        view.getModelCall(modelCallId),
+        "model call",
+        modelCallId,
+      );
+      const branch = requireEntity(
+        view.getBranch(call.branchId),
+        "branch",
+        call.branchId,
+      );
+      this.assertRunActive(view, branch, "prepared Model Call execution");
+      this.assertActiveModelCall(call, branch);
+      return { call };
+    });
+    const input = await this.renderer.materialize(
+      prepared.call.inputContextRevisionId,
+    );
+    let rawOutput: unknown;
     try {
-      output = await this.provider.complete({
-        messages: prepared.input,
-        continuation: prepared.providerContinuation,
+      rawOutput = await this.provider.complete({
+        messages: input,
+        continuation: prepared.call.providerContinuation,
         ...(signal === undefined ? {} : { signal }),
       });
     } catch (error) {
       if (signal?.aborted === true) {
         await this.cancelModelCall({
-          modelCallId: prepared.modelCall.id,
+          modelCallId: prepared.call.id,
           reason: serializedError(error).message,
         });
       } else {
         await this.failModelCall({
-          modelCallId: prepared.modelCall.id,
+          modelCallId: prepared.call.id,
           error: serializedError(error),
         });
       }
       throw error;
     }
+    let output: ModelOutput;
+    try {
+      output = validateModelOutput(rawOutput);
+    } catch (error) {
+      if (!(error instanceof ProviderOutputValidationError)) throw error;
+      await this.failModelCall({
+        modelCallId: prepared.call.id,
+        error: serializedError(error),
+      });
+      throw error;
+    }
     return this.commitModelOutput({
-      modelCallId: prepared.modelCall.id,
+      modelCallId: prepared.call.id,
       output,
     });
   }
@@ -387,9 +430,13 @@ export class RunExecutor {
     readonly modelCallId: ModelCallId;
     readonly output: ModelOutput;
   }): Promise<CommitModelOutputResult> {
+    const output = validateModelOutput(input.output);
     const call = await this.requireModelCall(input.modelCallId);
     return this.coordinator.runExclusive(call.branchId, () =>
-      this.commitModelOutputUnlocked(input),
+      this.commitModelOutputUnlocked({
+        modelCallId: input.modelCallId,
+        output,
+      }),
     );
   }
 

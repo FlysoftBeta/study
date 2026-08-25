@@ -154,5 +154,17 @@ describe("revision primitives and stores", () => {
         { kind: "tool-started", callId: "c" },
       ),
     ).toThrow(InvalidRunStateTransitionError);
+    expect(
+      transition(
+        { kind: "model-output-committed", modelCallId: "m" },
+        { kind: "steer-applied", steerId: "s" },
+      ),
+    ).toEqual({ kind: "ready-for-model" });
+    expect(
+      transition(
+        { kind: "tool-result-committed", callId: "c" },
+        { kind: "steer-applied", steerId: "s" },
+      ),
+    ).toEqual({ kind: "ready-for-model" });
   });
 });

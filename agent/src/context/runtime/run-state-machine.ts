@@ -71,8 +71,16 @@ export function transition(
     throw invalid(current, event);
   }
   if (event.kind === "steer-applied") {
-    if (isModelReady(current) || current.kind === "tool-pending")
+    if (
+      current.kind === "model-output-committed" ||
+      current.kind === "tool-result-committed"
+    ) {
+      // The persisted state must remember that the intervention needs another model call.
+      return { kind: "ready-for-model" };
+    }
+    if (current.kind === "ready-for-model" || current.kind === "tool-pending") {
       return current;
+    }
     throw invalid(current, event);
   }
   return event satisfies never;

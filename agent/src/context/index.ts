@@ -10,6 +10,7 @@ export * from "./model/steer.js";
 export * from "./model/tool-observation.js";
 export * from "./provider/generic-context-renderer.js";
 export * from "./provider/model-provider.js";
+export * from "./provider/model-output-validator.js";
 export * from "./provider/provider-message.js";
 export * from "./provider/scripted-model-provider.js";
 export * from "./revision/anchor-resolver.js";

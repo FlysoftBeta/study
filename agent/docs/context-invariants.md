@@ -33,9 +33,9 @@
 
 1. 每个 ModelCall 记录精确 `inputContextRevisionId`。Provider continuation 不改变这条逻辑事实。
 2. `RunExecutor` 是唯一推进 Branch state 的组件；转换必须经过 exhaustive `transition`，非法转换返回 `INVALID_RUN_STATE_TRANSITION`。
-3. 完整 Model Output 一次提交。相同输出重复提交幂等，不同输出冲突。
+3. 完整 Model Output 一次提交，并在 Provider 边界运行时验证。相同输出重复提交幂等，不同输出冲突；非法 Provider 输出必须 fail 对应 ModelCall 并恢复 Branch，Store/CAS 错误不得伪装成输出验证失败。
 4. Execution Branch 的 parent 只表达计算分叉，不进入 Turn tree。
-5. Branch state 必须精确描述 cursor Context：tool-pending 集合等于全部 unresolved Call，tool-running 指向其中一个 unresolved Call，其余稳定状态不得含 unresolved Call，model-streaming 必须指向以当前 cursor 为精确输入的 started ModelCall。
+5. Branch state 必须精确描述 cursor Context：tool-pending 集合等于全部 unresolved Call，tool-running 指向其中一个 unresolved Call，其余稳定状态不得含 unresolved Call，model-streaming 必须指向以当前 cursor 为精确输入的 started ModelCall。model-output-committed 表示无 Tool 的完整最终输出已经持久化，可直接完成 Branch；若之后应用 Steer，状态必须持久化为 ready-for-model。
 6. completed ModelCall 保存自身精确的 output Revision 和 completion Safe Point。Continuation 仅在同一 Branch cursor 精确停在该 output Revision 时复用。
 7. Provider failure/cancellation 在没有输出提交时不移动 cursor，并把 Branch 恢复到 ready-for-model；重启恢复必须由调用方显式触发。
 8. completed Run 必须选择属于自己的 completed Branch；failed Run 若有 selected Branch，该 Branch 必须 failed。选择 completed/failed Branch 会同步终结 active Run，selected Branch 自身完成/失败也会同步终结 Run。

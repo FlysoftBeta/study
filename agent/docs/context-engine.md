@@ -24,9 +24,9 @@ ContextRevision
 
 一次 `startRun` 会先确定 base Context。root Turn 从 Conversation 初始 Context 开始；child Turn 必须从 parent Turn 的 `selectedRunId` 再到该 Run 的 `selectedBranchId`，没有显式选择就失败。随后只把当前 Turn 的输入 Block append 到 base，创建 Run 和 root Execution Branch。显式 `baseContextRevisionId` 必须沿 revision parent 链回到同一 Conversation 的初始 Revision；它表达的是“追加当前 Turn 输入前的 base”，如果已经包含相同输入，Block 唯一性校验会拒绝重复。
 
-`prepareModelCall` 在可调用状态建立 Safe Point，应用已排队 Steer，触发 Reminder，验证并 materialize 当前 Revision，然后创建 `ModelCall(status=started)`。准备步骤不访问网络。调用方可以自己使用 `ModelProvider`，也可以调用 `runModelCall` convenience method。每个 ModelCall 永久记录 `inputContextRevisionId`；后来的 Compaction 或 Intervention 不会回写它。
+`prepareModelCall` 在可调用状态建立 Safe Point，应用已排队 Steer，触发 Reminder，验证并 materialize 当前 Revision，然后创建 `ModelCall(status=started)`。准备步骤不访问网络。调用方通常使用 `runModelCall` convenience method；需要在 Provider 等待前观察持久化 ModelCall ID 的过程编排器，可以依次调用 `prepareModelCall` 与 `runPreparedModelCall`，后者仍由 Context Engine 负责 Provider failure/cancellation 的领域终结。每个 ModelCall 永久记录 `inputContextRevisionId`；后来的 Compaction 或 Intervention 不会回写它。
 
-`commitModelOutput` 只接受完整输出。文本和 Tool Calls 被转换成不可变 Blocks，并 append 到 ModelCall 的精确输入 Revision。相同输出的重复提交幂等，不同输出会返回 `STORE_CONFLICT`。完成时 ModelCall 保存自身精确的 `outputContextRevisionId` 和 `completionSafePointId`；旧调用的幂等重试不会通过 Branch 的“最新状态”猜测原提交结果。
+`commitModelOutput` 只接受经过运行时验证的完整输出：content 必须是 string，Tool Calls 必须具有合法 name、revision、可 canonicalize arguments 和不重复的显式 Call ID，且输出不能同时缺少文本和 Tool Calls。文本和 Tool Calls 被转换成不可变 Blocks，并 append 到 ModelCall 的精确输入 Revision。相同输出的重复提交幂等，不同输出会返回 `STORE_CONFLICT`。Provider convenience path 收到非法输出时以 `INVALID_PROVIDER_OUTPUT` fail ModelCall 并恢复 Branch；直接调用 `commitModelOutput` 的非法提交只会被拒绝，仍保留 started/model-streaming，使调用方可以修正后重提。Store persistence 或 CAS 错误不会被重新标记为 Provider output failure。完成时 ModelCall 保存自身精确的 `outputContextRevisionId` 和 `completionSafePointId`；旧调用的幂等重试不会通过 Branch 的“最新状态”猜测原提交结果。
 
 Provider continuation 只作为可选物理优化句柄保存；Revision ancestry 才是领域事实。当前采用保守规则：仅当同一 Branch 的当前 cursor 精确等于某个已完成 ModelCall 的 `outputContextRevisionId` 时才复用。Compaction、Reminder expiry、Steer、Tool Result binding 和其他 revision 改写都会使 continuation 失效。没有 continuation 或 KV cache 时，Renderer 重新物化完整输入，逻辑语义不变。
 
