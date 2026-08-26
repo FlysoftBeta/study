@@ -239,6 +239,11 @@ await engine.commitToolObservation({
   branchId: rootBranch.id,
   callId: "search-1",
   observationId: garbage.id,
+  bindingEffect: {
+    kind: "executed",
+    classification: "read-only",
+    executionId: "search-execution-1",
+  },
 });
 const conclusion = await engine.prepareModelCall(rootBranch.id);
 const explored = await engine.commitModelOutput({
@@ -391,4 +396,4 @@ const reopened = new ContextEngine({
 console.log(await reopened.getRunGraph(run.id));
 ```
 
-每个成功 transaction 都持久化完整 schemaVersion 5 快照。旧文件会沿显式迁移链补齐 cancellation metadata、Prefix、Exploration/request ledger 和 Maintenance collections；version 4 的 executed Tool provenance 不会被补造 effect classification。迁移不会伪造 Scope Closure、Maintenance Completion 或 recovery decision。这个 adapter 面向单进程嵌入使用。
+每个成功 transaction 都持久化完整 schemaVersion 6 快照。旧文件会沿显式迁移链补齐 cancellation metadata、Prefix、Exploration/request ledger 和 Maintenance collections；version 4 的 executed Tool provenance 不会被补造 effect classification；version 5 的 Tool Result 若没有 binding evidence 则迁移为 `unknown`，不根据 Observation provenance 猜测 executed/replayed。迁移不会伪造 Scope Closure、Maintenance Completion 或 recovery decision。非法的 terminal Branch + active Scope 快照会被拒绝。这个 adapter 面向单进程嵌入使用。

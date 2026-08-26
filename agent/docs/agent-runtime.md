@@ -45,13 +45,13 @@ Planner 保护高权威/干预 Block、最近 user window 和完整 Tool protoco
 
 `ToolRegistry` 只按 `(name, revision)` 精确解析。没有“最新 revision”回退，重复注册同一精确身份会抛出带 `TOOL_REGISTRATION_CONFLICT` code 的结构化错误。`list()` 只暴露描述信息，不暴露可执行函数。
 
-执行 pending Call 的顺序是：从 Branch 当前 Revision 精确读取 `ToolCallBlock`，`startTool()`，精确解析并执行 Tool，`recordToolObservation()`，最后 `commitToolObservation()`。每次提交后 Runtime 丢弃旧 Branch 读值并重新读取，因此 Context Engine 在安全点应用的 Steer 可以取消尚未开始的剩余 Call。
+执行 pending Call 的顺序是：从 Branch 当前 Revision 精确读取 `ToolCallBlock`，`startTool()`，精确解析并执行 Tool，`recordToolObservation()`，最后 `commitToolObservation()` 并附带这次绑定的 `bindingEffect`。真正进入 handler 后写入 `executed`；Exploration 前置拦截写入 `policy-blocked`；不可用或不确定恢复写入 `unknown`。每次提交后 Runtime 丢弃旧 Branch 读值并重新读取，因此 Context Engine 在安全点应用的 Steer 可以取消尚未开始的剩余 Call。
 
 Tool 实现只获得 arguments、Run/Branch/Call ID、AbortSignal 和确定性的 idempotency key。这个 key 由 Run ID、Branch ID 和 Call ID 共同编码，同一个 persisted `tool-running` Call 在恢复时得到相同 key。Tool Call 的 `environmentIdentity` 不传给 Tool 实现，但会原样传入 Observation 记录并参与 Context Engine 的 request fingerprint，因而不会在绑定时丢失环境身份。
 
 第一版类型只允许 `retryMode: "read-only" | "idempotent"`，Registry 在运行时也拒绝其他值。进程可能在外部动作完成后、Observation 提交前退出；恢复 `tool-running` 因而可能重复调用工具。真正不可幂等的外部动作需要未来的 Tool Execution Journal、持久化 execution claim 与对账协议，本版本明确不支持。
 
-active Exploration Scope 会收紧这条规则：只有 `read-only` handler 可以进入；`idempotent` handler 在执行前生成结构化 policy error。pending Call 的 `policy-blocked` provenance 可证明没有外部动作；从旧 `tool-running` 恢复时，即使本进程没有重入 handler，也不能证明旧进程未执行，因此记录为不确定 synthetic provenance，后续 squash 必须 fail closed。
+active Exploration Scope 会收紧这条规则：只有 `read-only` handler 可以进入；`idempotent` handler 在执行前生成结构化 policy error。pending Call 的 `policy-blocked` Observation provenance **和** binding effect 可证明没有外部动作；从旧 `tool-running` 恢复时，即使本进程没有重入 handler，也不能证明旧进程未执行，因此 Observation 为 synthetic、binding 为 `unknown`，后续 squash 必须 fail closed。Replay 另一 Trace 的 Observation 不会调用当前 handler，binding 为 `replayed`，在证据完整时允许 squash。
 
 未知 Tool 或不支持的 revision 会产生 synthetic error Observation 并闭合 Call，模型可以看到 `TOOL_UNAVAILABLE` 后改正。真实 Tool 返回 error 或抛异常时，Observation 使用 `provenance.kind: "executed"`；Error 只规范化为稳定的 `name`、`message` 和可选 `code`，不会保存 Error 实例、stack、额外对象或循环引用。不可 JSON 安全序列化的成功结果也会被转成 error Observation，避免因结果形状把 Branch 永久留在 `tool-running`。
 

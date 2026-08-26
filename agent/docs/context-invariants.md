@@ -27,8 +27,8 @@
 3. 删除 Tool Call 却保留 Result、孤立 Result、重复 Result、未知 Observation 都是 `TOOL_PROTOCOL_ERROR`。
 4. 普通 Model Call 的输入必须闭合所有 Tool Calls。只有 Runtime 明确处于 `tool-pending` 的 Safe Point 验证允许未闭合协议，且不能直接 prepare 下一次普通 Model Call。
 5. 非 synthetic Observation 必须与 Tool Call fingerprint 完全一致；不兼容导入不得伪装为真实结果。
-6. Observation content 只存一份；ToolResultBlock 保存 observationId 和 binding provenance。
-7. active Exploration Scope 内只允许 `read-only` Tool handler；`idempotent` 不等于只读。策略前置拦截必须用可审计 provenance 表示，不能伪装成 handler failure。
+6. Observation content 只存一份；ToolResultBlock 保存 observationId 和这次绑定的 `origin.effect`。effect 不随 Observation 被其他 Branch 复用。
+7. active Exploration Scope 内只允许 `read-only` Tool handler；`idempotent` 不等于只读。策略前置拦截必须用 binding `policy-blocked` 表示，不能伪装成 handler failure。
 
 ## Model Call 与 Execution
 
@@ -41,7 +41,7 @@
 7. Provider failure/cancellation 在没有输出提交时不移动 cursor，并把 Branch 恢复到 ready-for-model；重启恢复必须由调用方显式触发。
 8. completed Run 必须选择属于自己的 completed Branch；failed Run 若有 selected Branch，该 Branch 必须 failed。选择 completed/failed Branch 会同步终结 active Run，selected Branch 自身完成/失败也会同步终结 Run。
 9. completed、failed、cancelled Run 不允许换选或继续执行 Branch。Run 与 ModelCall 仅在 cancelled 状态允许非空 `cancellationReason`，原因一旦终结写入便不可修改。
-10. Branch 进入 completed 前必须没有 active Exploration Scope；最终模型输出遗留的 Scope 由 Runtime 以明确 policy actor 自动 keep，不能自动 squash。
+10. Branch 进入 completed 或 failed 前必须没有 active Exploration Scope；最终模型输出遗留的 Scope 由 Runtime 以明确 policy actor 自动 keep，不能自动 squash。底层 `failBranch` 采用同一拒绝策略。
 
 ## Safe Point 与 Steer
 
@@ -74,7 +74,9 @@
 8. Runtime-owned Context control Tool 不进入业务 Tool handler。参数错误转为 error Observation 并闭合协议；领域 CAS/Store 冲突不得伪装为模型参数错误。
 9. Control Tool 必须是一个 Model Output 中唯一的 Tool Call。open/close、Tool Result binding 和 Scope lifecycle 必须原子可见，不能留下半开的协议边界。
 10. Squash control 完成后，Runtime 只有在取得 result Branch driver lease 后才能继续；lease transfer 失败返回明确 handoff conflict，不能同时驱动 source/result。
-11. `externalEffectsAssertion` 只是协议声明。Squash 必须逐个验证 Checkpoint 后 exact Tool name/revision 的持久化 provenance；只有实际执行且 classification 为 read-only，或明确证明 handler 前置拦截的记录可通过。缺失/不匹配/恢复不确定一律 fail closed。
+11. `externalEffectsAssertion` 只是协议声明。Squash 必须沿 checkpoint→source head 的不可变 lineage 审计每一个引入的 Tool Result **binding effect**；Historical/Exploration Summary 不是 effect proof。`executed + read-only`、`replayed`、`policy-blocked` 与 `context-control` 可通过；`executed + idempotent`、`unknown`、缺失或不一致 evidence 一律 fail closed。Compaction 不得擦除较早 Revision 中的 binding。
+12. Observation provenance 描述可复用结果从何而来；Binding effect 描述当前 Call 是否执行了 handler。两者不可互相推断。
+13. Branch 进入 completed 或 failed 前必须没有 active Exploration Scope。该检查发生在 Branch completion/failure 事务内。ContextEngine 拒绝非法终态，不自动 keep/squash/abandon。
 
 ## Context Capacity 与 Maintenance
 
@@ -113,4 +115,4 @@
 6. 每个会推进 Branch cursor/state 的高层操作按 Branch ID 串行，并用 expected cursor/state 做最终 compare-and-swap。Provider 等待不持有 Branch lock。
 7. Steer/Reminder 的 transaction-scoped Editor mutation 不得调用 `store.transaction()`；外层 Executor transaction 是 intervention 状态与 cursor 的唯一提交边界。
 8. 完整 snapshot validator 独立验证 Run/selected Branch 终态、cancellation metadata，以及 Steer/Reminder delivery lineage，不能依赖 facade 已按正确顺序调用。
-9. schemaVersion 5 snapshot 必须持久化 Prefix、Exploration、request ledger、Maintenance collections、Tool effect provenance 与 Runtime policy actor。version 4 迁移不得为旧 executed Observation 伪造 effect classification；旧 schema migration 只能补入可确定的默认/缺省事实，不能伪造 Closure、Completion 或 recovery 决策。
+9. schemaVersion 6 snapshot 必须持久化 Prefix、Exploration、request ledger、Maintenance collections、Tool Result binding effect 与 Runtime policy actor。version 5→6 把缺少 binding evidence 的 Tool Result 迁移为 `unknown`，不得根据 `ToolObservation.provenance.effectClassification` 猜测 executed/replayed。version 4 迁移不得为旧 executed Observation 伪造 effect classification；旧 schema migration 只能补入可确定的默认/缺省事实，不能伪造 Closure、Completion 或 recovery 决策。非法的 terminal Branch + active Scope 快照被拒绝，不会被修复成 Closure。

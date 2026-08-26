@@ -42,11 +42,11 @@ Compaction 是受限 replace。它创建 `HistoricalSummaryBlock`，精确保存
 
 ## Tool Observation 与探索
 
-`ToolObservation` 表达工具实际观察到的内容；`ToolResultBlock` 表达把该 Observation 绑定到某个具体 Tool Call/Execution Branch。两者分离，才能安全复用来自另一 trace 的真实结果，又不复制 observation content。
+`ToolObservation` 表达可复用的工具结果及其最初来源；`ToolResultBlock.origin.effect` 表达把该 Observation 绑定到某个具体 Tool Call 时，当前 Trace 是否执行了 handler。两者分离，才能把 Trace A 的 executed Observation 安全 replay 到 Trace B，而不把 A 的副作用语义带到 B。Compaction 可以替换当前可见的 Tool Result，但不能删除 binding 所在的 immutable Block。
 
-非 synthetic Observation 的 fingerprint 由 tool name、canonical arguments、tool revision 和可选 environment identity 计算。Canonical JSON 会递归排序 object keys，因此 `{a: 1, b: 2}` 与 `{b: 2, a: 1}` 兼容。不匹配结果返回 `OBSERVATION_MISMATCH`；只有调用方明确创建的 synthetic Observation 可以表达反事实结果。
+非 synthetic Observation 的 fingerprint 由 tool name、canonical arguments、tool revision 和可选 environment identity 计算。Canonical JSON 会递归排序 object keys，因此 `{a: 1, b: 2}` 与 `{b: 2, a: 1}` 兼容。不匹配结果返回 `OBSERVATION_MISMATCH`；只有调用方明确创建的 synthetic Observation 可以表达反事实结果。Replay 还要求 `sourceCallId` 真正属于 `sourceRunId`，并且 source Call 与当前 Call 都与 Observation fingerprint 兼容。
 
-`branchWithToolObservation` 先验证兼容性，再从 source Branch 当前的 Tool Call Context 创建 child Execution Branch和 child Revision。source cursor 不变。多个 child 共享相同的逻辑前缀，各自只含一个对应 Tool Result，最后由 `selectExecutionBranch` 显式选择；未选分支不会删除。
+`branchWithToolObservation` 先验证兼容性，再从 source Branch 当前的 Tool Call Context 创建 child Execution Branch和 child Revision，并写入 `replayed` binding。source cursor 不变。多个 child 共享相同的逻辑前缀，各自只含一个对应 Tool Result，最后由 `selectExecutionBranch` 显式选择；未选分支不会删除。公开 `commitToolObservation` 可附带可信 `bindingEffect`；省略时持久化为 `unknown`。
 
 Prefix Checkpoint 捕获 active Branch 上一个协议已闭合的稳定 Revision。`squashToPrefix` 不会删掉探索 trace：它从 Checkpoint Revision 创建新的 result Revision 和 result Branch，并把 source Branch 显式标记为 `superseded-by-squash`。可选的 `ExplorationSummaryBlock` 是低权威 user 历史数据；source Revision、Blocks、Branch 和 `PrefixSquashRecord` 都继续可审计。
 
@@ -105,10 +105,10 @@ Steer 可以随时入队，但 streaming 或 tool-running 期间不改 Context�
 
 ## 持久化和并发边界
 
-`InMemoryContextStore` 串行 transaction，每次在隔离副本上运行，引用完整性校验和 adapter 持久化成功后才交换当前快照。`JsonContextStore` 在这个机制上先写同目录临时文件，再原子 rename；当前文件使用 `schemaVersion: 5`，打开时验证 collection 形状与跨实体引用。迁移链保留旧 cancellation metadata、Prefix Squash，并为旧 snapshot 补齐 Exploration、request ledger 和 Maintenance collections；version 4→5 采用 additive provenance/actor 结构，但不会为旧 executed Observation 伪造 effect classification。缺失证据在 Exploration squash 时 fail closed。它只保证单进程串行语义，不提供分布式锁或多进程冲突协调。
+`InMemoryContextStore` 串行 transaction，每次在隔离副本上运行，引用完整性校验和 adapter 持久化成功后才交换当前快照。`JsonContextStore` 在这个机制上先写同目录临时文件，再原子 rename；当前文件使用 `schemaVersion: 6`，打开时验证 collection 形状与跨实体引用。迁移链保留旧 cancellation metadata、Prefix Squash，并为旧 snapshot 补齐 Exploration、request ledger 和 Maintenance collections；version 4→5 采用 additive Observation provenance/actor 结构，但不会为旧 executed Observation 伪造 effect classification；version 5→6 把没有 binding evidence 的 Tool Result 迁移为 `unknown`，不根据 Observation provenance 猜测 executed/replayed。缺失证据在 Exploration squash 时 fail closed。非法的 terminal Branch + active Scope 快照被拒绝，不会被修复成 Closure。它只保证单进程串行语义，不提供分布式锁或多进程冲突协调。
 
 单个高层 Branch 操作可能跨越多个 transaction，因此 Runtime 另有单进程、按 Branch ID 的 Promise-tail coordinator。prepare 阶段和最终 commit/fail 分别持锁，Provider 网络等待不持锁，所以 streaming 期间仍可立即 queue Steer。最终 cursor/state 更新同时比较 expected Context Revision 和 expected state；冲突可以留下不可达的 immutable Revision，但不能覆盖另一操作已提交的 Branch 推进。
 
 `compactBranch()` 返回 Compaction 本身的 Revision、所有 after-compaction Reminder 处理后的最终 Branch/current Revision，以及本次 delivery IDs。调用方不应假定 Compaction Revision 必然就是最终 cursor。
 
-Branch completion、Branch failure、Run cancellation 和 selection 是不同操作。`completeBranch` 只终结闭合 Tool protocol 的 Branch；如果它已被选择，同一事务也把 Run 终结为 completed。`failBranch` 对 selected Branch 同理。running/paused Run 选择 completed/failed Branch 会在同一事务进入对应终态，选择非终态 Branch 则保持 active。completed Run 必须选择属于自己的 completed Branch；failed Run 若有选择，该 Branch 必须 failed。completed、failed、cancelled Run 的选择冻结，同 ID 重复选择幂等。`cancelRun` 会取消仍在 streaming 的 ModelCall，并使 Run 拒绝后续 Branch 执行或换选。
+Branch completion、Branch failure、Run cancellation 和 selection 是不同操作。`completeBranch` 与 `failBranch` 只终结闭合 Tool protocol 的 Branch，并在同一事务中拒绝仍拥有 active Exploration Scope 的终态转换；如果它已被选择，同一事务也把 Run 终结为 completed/failed。running/paused Run 选择 completed/failed Branch 会在同一事务进入对应终态，选择非终态 Branch 则保持 active。completed Run 必须选择属于自己的 completed Branch；failed Run 若有选择，该 Branch 必须 failed。completed、failed、cancelled Run 的选择冻结，同 ID 重复选择幂等。`cancelRun` 会取消仍在 streaming 的 ModelCall，并使 Run 拒绝后续 Branch 执行或换选。
