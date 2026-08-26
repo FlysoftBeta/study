@@ -15,6 +15,7 @@ export * from "./model/prefix-squash.js";
 export * from "./model/reminder.js";
 export * from "./model/steer.js";
 export * from "./model/tool-observation.js";
+export * from "./model/tool-binding.js";
 export * from "./provider/generic-context-renderer.js";
 export * from "./provider/compaction-source.js";
 export * from "./provider/block-authority.js";

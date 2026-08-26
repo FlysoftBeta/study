@@ -11,6 +11,7 @@ import type {
   ToolCallId,
   TurnId,
 } from "./ids.js";
+import type { ToolBindingEffect } from "./tool-binding.js";
 
 /** Shared immutable metadata for every provider-neutral context block. */
 export interface BaseBlock {
@@ -71,7 +72,11 @@ export interface ToolCallBlock extends BaseBlock {
   };
 }
 
-/** Binding between one Tool Call and a separately stored Observation. */
+/**
+ * Binding between one Tool Call and a separately stored Observation.
+ * `origin.effect` is this Call's execution evidence; it does not travel with
+ * the Observation when another Trace reuses the same result.
+ */
 export interface ToolResultBlock extends BaseBlock {
   readonly kind: "tool-result";
   readonly callId: ToolCallId;
@@ -80,6 +85,7 @@ export interface ToolResultBlock extends BaseBlock {
   readonly origin: {
     readonly kind: "tool-binding";
     readonly branchId: ExecutionBranchId;
+    readonly effect: ToolBindingEffect;
   };
 }
 

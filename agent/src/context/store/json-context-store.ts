@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ContextInvariantError } from "../errors.js";
 import type { ExecutionBranch, ModelCall, Run } from "../model/execution.js";
+import { legacyV5ToolBindingEffect } from "../model/tool-binding.js";
 import type { ContextStoreSnapshot } from "./context-store.js";
 import { emptyStoreSnapshot } from "./context-store.js";
 import {
@@ -10,8 +11,14 @@ import {
 } from "./in-memory-context-store.js";
 
 type LegacyBranch = Omit<ExecutionBranch, "disposition">;
-type VersionFourContextStoreSnapshot = Omit<
+type VersionFiveContextStoreSnapshot = Omit<
   ContextStoreSnapshot,
+  "schemaVersion"
+> & {
+  readonly schemaVersion: 5;
+};
+type VersionFourContextStoreSnapshot = Omit<
+  VersionFiveContextStoreSnapshot,
   "schemaVersion"
 > & {
   readonly schemaVersion: 4;
@@ -84,7 +91,8 @@ function parseSnapshot(value: unknown): ContextStoreSnapshot {
     candidate.schemaVersion !== 2 &&
     candidate.schemaVersion !== 3 &&
     candidate.schemaVersion !== 4 &&
-    candidate.schemaVersion !== 5
+    candidate.schemaVersion !== 5 &&
+    candidate.schemaVersion !== 6
   ) {
     throw new ContextInvariantError("Unsupported JSON store schema version.", {
       schemaVersion: candidate.schemaVersion,
@@ -101,10 +109,12 @@ function parseSnapshot(value: unknown): ContextStoreSnapshot {
       candidate as unknown as VersionOneContextStoreSnapshot,
     );
   } else if (candidate.schemaVersion === 2) {
-    snapshot = migrateVersionFour(
-      migrateVersionThree(
-        migrateVersionTwo(
-          candidate as unknown as VersionTwoContextStoreSnapshot,
+    snapshot = migrateVersionFive(
+      migrateVersionFour(
+        migrateVersionThree(
+          migrateVersionTwo(
+            candidate as unknown as VersionTwoContextStoreSnapshot,
+          ),
         ),
       ),
     );
@@ -118,9 +128,11 @@ function parseSnapshot(value: unknown): ContextStoreSnapshot {
         "JSON store schemaVersion 3 is missing Prefix Squash collections or Branch dispositions.",
       );
     }
-    snapshot = migrateVersionFour(
-      migrateVersionThree(
-        candidate as unknown as VersionThreeContextStoreSnapshot,
+    snapshot = migrateVersionFive(
+      migrateVersionFour(
+        migrateVersionThree(
+          candidate as unknown as VersionThreeContextStoreSnapshot,
+        ),
       ),
     );
   } else if (candidate.schemaVersion === 4) {
@@ -138,8 +150,28 @@ function parseSnapshot(value: unknown): ContextStoreSnapshot {
         "JSON store schemaVersion 4 is missing Context control collections or Branch dispositions.",
       );
     }
-    snapshot = migrateVersionFour(
-      candidate as unknown as VersionFourContextStoreSnapshot,
+    snapshot = migrateVersionFive(
+      migrateVersionFour(
+        candidate as unknown as VersionFourContextStoreSnapshot,
+      ),
+    );
+  } else if (candidate.schemaVersion === 5) {
+    if (
+      !Array.isArray(candidate.prefixCheckpoints) ||
+      !Array.isArray(candidate.prefixSquashes) ||
+      !Array.isArray(candidate.explorationScopes) ||
+      !Array.isArray(candidate.explorationClosures) ||
+      !Array.isArray(candidate.operationRequests) ||
+      !Array.isArray(candidate.contextMaintenanceAttempts) ||
+      !Array.isArray(candidate.contextMaintenanceCompletions) ||
+      !hasExplicitBranchDispositions(candidate.branches)
+    ) {
+      throw new ContextInvariantError(
+        "JSON store schemaVersion 5 is missing Context control collections or Branch dispositions.",
+      );
+    }
+    snapshot = migrateVersionFive(
+      candidate as unknown as VersionFiveContextStoreSnapshot,
     );
   } else {
     if (
@@ -153,7 +185,7 @@ function parseSnapshot(value: unknown): ContextStoreSnapshot {
       !hasExplicitBranchDispositions(candidate.branches)
     ) {
       throw new ContextInvariantError(
-        "JSON store schemaVersion 5 is missing Context control collections or Branch dispositions.",
+        "JSON store schemaVersion 6 is missing Context control collections or Branch dispositions.",
       );
     }
     snapshot = candidate as unknown as ContextStoreSnapshot;
@@ -180,7 +212,9 @@ function migrateVersionOne(
         call.status === "cancelled" ? LEGACY_CANCELLATION_REASON : null,
     })),
   };
-  return migrateVersionFour(migrateVersionThree(migrateVersionTwo(versionTwo)));
+  return migrateVersionFive(
+    migrateVersionFour(migrateVersionThree(migrateVersionTwo(versionTwo))),
+  );
 }
 
 /** Adds Prefix Squash collections and explicit active Branch dispositions. */
@@ -215,13 +249,38 @@ function migrateVersionThree(
 }
 
 /**
- * Adopts additive effect provenance and Runtime policy actors. Legacy executed
- * observations remain unclassified so safety checks can fail closed.
+ * Adopts additive Observation effect provenance and Runtime policy actors.
+ * Legacy executed observations remain unclassified so safety checks can fail closed.
  */
 function migrateVersionFour(
   snapshot: VersionFourContextStoreSnapshot,
-): ContextStoreSnapshot {
+): VersionFiveContextStoreSnapshot {
   return { ...snapshot, schemaVersion: 5 };
+}
+
+/**
+ * Promotes Tool Result bindings to explicit effect evidence. v5 bindings had no
+ * binding-level proof, so they become `unknown` rather than inheriting Observation
+ * provenance.
+ */
+function migrateVersionFive(
+  snapshot: VersionFiveContextStoreSnapshot,
+): ContextStoreSnapshot {
+  return {
+    ...snapshot,
+    schemaVersion: 6,
+    blocks: snapshot.blocks.map((block) => {
+      if (block.kind !== "tool-result") return block;
+      return {
+        ...block,
+        origin: {
+          kind: "tool-binding",
+          branchId: block.origin.branchId,
+          effect: legacyV5ToolBindingEffect(),
+        },
+      };
+    }),
+  };
 }
 
 function hasExplicitBranchDispositions(value: unknown): boolean {

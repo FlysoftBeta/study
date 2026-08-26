@@ -156,13 +156,38 @@ export class StoreConflictError extends ContextEngineError {
 /** Revision parent links are malformed or do not prove the requested ancestry. */
 export class RevisionLineageError extends ContextEngineError {
   public constructor(
-    reason: "missing-revision" | "cycle" | "not-ancestor",
+    reason:
+      | "missing-revision"
+      | "cycle"
+      | "not-ancestor"
+      | "unknown-operation"
+      | "missing-block",
     details: Readonly<Record<string, unknown>>,
   ) {
     super(
       "REVISION_LINEAGE_ERROR",
       `Context Revision lineage validation failed: ${reason}.`,
       { reason, ...details },
+    );
+  }
+}
+
+/**
+ * A Branch cannot become completed or failed while it still owns an unclosed
+ * Exploration Scope. ContextEngine does not choose keep/squash/abandon.
+ */
+export class ActiveExplorationScopePreventsBranchTerminalError extends ContextEngineError {
+  public constructor(input: {
+    readonly branchId: string;
+    readonly scopeId: string;
+    readonly transition: "completion" | "failure";
+  }) {
+    super(
+      input.transition === "completion"
+        ? "ACTIVE_EXPLORATION_SCOPE_PREVENTS_BRANCH_COMPLETION"
+        : "ACTIVE_EXPLORATION_SCOPE_PREVENTS_BRANCH_FAILURE",
+      `Branch '${input.branchId}' cannot become ${input.transition === "completion" ? "completed" : "failed"} while Exploration Scope '${input.scopeId}' is active.`,
+      { branchId: input.branchId, scopeId: input.scopeId },
     );
   }
 }

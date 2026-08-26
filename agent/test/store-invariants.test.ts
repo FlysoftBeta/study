@@ -6,7 +6,7 @@ import {
   MonotonicIdGenerator,
   StoreConflictError,
 } from "../src/index.js";
-import { TestClock } from "./helpers.js";
+import { startedRoot, TestClock } from "./helpers.js";
 
 async function fixture() {
   const store = new InMemoryContextStore();
@@ -182,5 +182,166 @@ describe("Store update and graph invariants", () => {
         });
       }),
     );
+  });
+});
+
+describe("Tool binding and terminal Scope snapshot invariants", () => {
+  async function toolBindingFixture() {
+    const store = new InMemoryContextStore();
+    const engine = new ContextEngine({
+      store,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const root = await startedRoot(engine);
+    const prepared = await engine.prepareModelCall(root.branchId);
+    await engine.commitModelOutput({
+      modelCallId: prepared.modelCall.id,
+      output: {
+        toolCalls: [
+          {
+            id: "bind-call",
+            name: "lookup",
+            arguments: {},
+            toolRevision: "1",
+          },
+        ],
+      },
+    });
+    const observation = await engine.recordToolObservation({
+      toolName: "lookup",
+      arguments: {},
+      toolRevision: "1",
+      content: "ok",
+      resultKind: "success",
+      provenance: {
+        kind: "executed",
+        toolName: "lookup",
+        toolRevision: "1",
+        executionId: "exec-1",
+        effectClassification: "read-only",
+      },
+    });
+    await engine.commitToolObservation({
+      branchId: root.branchId,
+      callId: "bind-call",
+      observationId: observation.id,
+      bindingEffect: {
+        kind: "executed",
+        classification: "read-only",
+        executionId: "exec-1",
+      },
+    });
+    return { store, engine, root, observation };
+  }
+
+  it("rejects replayed sourceCall that does not belong to sourceRun", async () => {
+    const data = await toolBindingFixture();
+    const other = await startedRoot(data.engine);
+    const snapshot = await data.store.exportSnapshot();
+    expect(
+      () =>
+        new InMemoryContextStore({
+          ...snapshot,
+          blocks: snapshot.blocks.map((block) =>
+            block.kind === "tool-result"
+              ? {
+                  ...block,
+                  origin: {
+                    ...block.origin,
+                    effect: {
+                      kind: "replayed",
+                      sourceObservationId: data.observation.id,
+                      sourceRunId: other.runId,
+                      sourceCallId: "bind-call",
+                    },
+                  },
+                }
+              : block,
+          ),
+        }),
+    ).toThrow(ContextEngineError);
+  });
+
+  it("rejects executed bindings missing classification or executionId", async () => {
+    const data = await toolBindingFixture();
+    const snapshot = await data.store.exportSnapshot();
+    expect(
+      () =>
+        new InMemoryContextStore({
+          ...snapshot,
+          blocks: snapshot.blocks.map((block) =>
+            block.kind === "tool-result"
+              ? {
+                  ...block,
+                  origin: {
+                    ...block.origin,
+                    effect: {
+                      kind: "executed",
+                      executionId: "exec-1",
+                    } as never,
+                  },
+                }
+              : block,
+          ),
+        }),
+    ).toThrow(ContextEngineError);
+  });
+
+  it("rejects policy-blocked bindings with the wrong policy code", async () => {
+    const data = await toolBindingFixture();
+    const snapshot = await data.store.exportSnapshot();
+    expect(
+      () =>
+        new InMemoryContextStore({
+          ...snapshot,
+          blocks: snapshot.blocks.map((block) =>
+            block.kind === "tool-result"
+              ? {
+                  ...block,
+                  origin: {
+                    ...block.origin,
+                    effect: {
+                      kind: "policy-blocked",
+                      policyCode: "OTHER_POLICY",
+                    } as never,
+                  },
+                }
+              : block,
+          ),
+        }),
+    ).toThrow(ContextEngineError);
+  });
+
+  it("rejects a terminal Branch that still owns an active Exploration Scope", async () => {
+    const store = new InMemoryContextStore();
+    const engine = new ContextEngine({
+      store,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const root = await startedRoot(engine);
+    const checkpoint = await engine.createPrefixCheckpoint({
+      branchId: root.branchId,
+    });
+    const scope = await engine.openExplorationScope({
+      branchId: root.branchId,
+      checkpointId: checkpoint.id,
+      goal: "must not complete",
+      requestId: "open-terminal-invariant",
+    });
+    const snapshot = await store.exportSnapshot();
+    expect(
+      () =>
+        new InMemoryContextStore({
+          ...snapshot,
+          branches: snapshot.branches.map((branch) =>
+            branch.id === root.branchId
+              ? { ...branch, state: { kind: "completed" as const } }
+              : branch,
+          ),
+        }),
+    ).toThrow(ContextEngineError);
+    expect(scope.ownerBranchId).toBe(root.branchId);
   });
 });

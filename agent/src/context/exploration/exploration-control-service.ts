@@ -332,6 +332,7 @@ export class ExplorationControlService {
       branchId: branch.id,
       callId: call.callId,
       observationId,
+      bindingEffect: { kind: "context-control" },
     });
     const remaining = branch.state.callIds.filter(
       (callId) => callId !== call.callId,

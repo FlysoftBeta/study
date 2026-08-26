@@ -198,7 +198,11 @@ describe("Context sizing and deterministic Compaction planning", () => {
       callId: id,
       observationId: `observation-${id}`,
       resultKind: "success",
-      origin: { kind: "tool-binding", branchId: "branch" },
+      origin: {
+        kind: "tool-binding",
+        branchId: "branch",
+        effect: { kind: "unknown", reason: "planner-fixture" },
+      },
       createdAt: 1,
     });
     const blocks = [

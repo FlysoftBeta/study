@@ -72,3 +72,20 @@ export function requestFingerprint(input: {
   });
   return createHash("sha256").update(canonical).digest("hex");
 }
+
+/** Fingerprint of a persisted Tool Call Block, using the same canonical request identity. */
+export function toolCallRequestFingerprint(call: {
+  readonly toolName: string;
+  readonly arguments: unknown;
+  readonly toolRevision: string;
+  readonly environmentIdentity?: string;
+}): string {
+  return requestFingerprint({
+    toolName: call.toolName,
+    arguments: call.arguments,
+    toolRevision: call.toolRevision,
+    ...(call.environmentIdentity === undefined
+      ? {}
+      : { environmentIdentity: call.environmentIdentity }),
+  });
+}

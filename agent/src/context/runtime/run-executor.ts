@@ -1,4 +1,5 @@
 import {
+  ActiveExplorationScopePreventsBranchTerminalError,
   ContextInvariantError,
   ContextCapacityExceededError,
   EntityNotFoundError,
@@ -50,7 +51,15 @@ import type {
 import type { GenericContextRenderer } from "../provider/generic-context-renderer.js";
 import type { ContextEditor } from "../revision/context-editor.js";
 import type { ContextStore, ContextStoreView } from "../store/context-store.js";
-import type { ObservationService } from "../tool/observation-service.js";
+import {
+  findToolCallInRun,
+  type ObservationService,
+} from "../tool/observation-service.js";
+import {
+  type ToolBindingEffect,
+  unspecifiedCommitToolBindingEffect,
+} from "../model/tool-binding.js";
+import type { ToolObservation } from "../model/tool-observation.js";
 import { canonicalJson } from "../tool/request-fingerprint.js";
 import {
   PromiseTailBranchOperationCoordinator,
@@ -771,6 +780,11 @@ export class RunExecutor {
     readonly branchId: ExecutionBranchId;
     readonly callId: ToolCallId;
     readonly observationId: ObservationId;
+    /**
+     * Trusted evidence for this Call→Observation attachment. Omitted commits
+     * persist `unknown` and cannot authorize Exploration squash.
+     */
+    readonly bindingEffect?: ToolBindingEffect;
   }): Promise<ExecutionBranch> {
     return this.coordinator.runExclusive(input.branchId, () =>
       this.commitToolObservationUnlocked(input),
@@ -781,6 +795,7 @@ export class RunExecutor {
     readonly branchId: ExecutionBranchId;
     readonly callId: ToolCallId;
     readonly observationId: ObservationId;
+    readonly bindingEffect?: ToolBindingEffect;
   }): Promise<ExecutionBranch> {
     const before = await this.store.read(async (view) => {
       const branch = requireEntity(
@@ -806,6 +821,8 @@ export class RunExecutor {
       branchId: before.branch.id,
       callId: input.callId,
       observationId: input.observationId,
+      bindingEffect:
+        input.bindingEffect ?? unspecifiedCommitToolBindingEffect(),
     });
     const pending = await this.pendingCalls(revision.id);
     let branch = await this.store.transaction(async (tx) => {
@@ -887,7 +904,13 @@ export class RunExecutor {
           },
         );
       }
-      return { source, call };
+      const observation = requireEntity(
+        view.getObservation(input.observationId),
+        "observation",
+        input.observationId,
+      );
+      const bindingEffect = replayedBindingEffect(view, observation);
+      return { source, call, bindingEffect };
     });
     const childId = this.ids.next("branch");
     const child: ExecutionBranch = {
@@ -906,6 +929,7 @@ export class RunExecutor {
       branchId: child.id,
       callId: input.callId,
       observationId: input.observationId,
+      bindingEffect: sourceData.bindingEffect,
     });
     const pending = await this.pendingCalls(revision.id);
     let updated: ExecutionBranch = await this.store.transaction(async (tx) => {
@@ -1029,19 +1053,13 @@ export class RunExecutor {
       this.assertExpectedBranch(branch, existing, "Branch completion");
       const run = requireEntity(tx.getRun(branch.runId), "run", branch.runId);
       this.assertRunActive(tx, branch, "Branch completion");
-      const activeScope = tx
-        .listExplorationScopesByRun(branch.runId)
-        .find(
-          (scope) =>
-            scope.ownerBranchId === branch.id &&
-            tx.getExplorationClosureByScope(scope.id) === undefined,
-        );
+      const activeScope = findActiveScopeOnBranch(tx, branch);
       if (activeScope !== undefined) {
-        throw new StoreConflictError(
-          "branch",
-          branch.id,
-          `active Exploration Scope '${activeScope.id}' must be closed before completion`,
-        );
+        throw new ActiveExplorationScopePreventsBranchTerminalError({
+          branchId: branch.id,
+          scopeId: activeScope.id,
+          transition: "completion",
+        });
       }
       const completed = { ...branch, state: nextState };
       tx.updateBranch(completed);
@@ -1112,6 +1130,14 @@ export class RunExecutor {
       this.assertExpectedBranch(branch, existing, "Branch failure");
       const run = requireEntity(tx.getRun(branch.runId), "run", branch.runId);
       this.assertRunActive(tx, branch, "Branch failure");
+      const activeScope = findActiveScopeOnBranch(tx, branch);
+      if (activeScope !== undefined) {
+        throw new ActiveExplorationScopePreventsBranchTerminalError({
+          branchId: branch.id,
+          scopeId: activeScope.id,
+          transition: "failure",
+        });
+      }
       const failed = { ...branch, state: nextState };
       tx.updateBranch(failed);
       if (run.selectedBranchId === branch.id) {
@@ -1235,6 +1261,10 @@ export class RunExecutor {
         branchId: current.id,
         callId,
         observationId: observation.id,
+        bindingEffect: {
+          kind: "unknown",
+          reason: "steer-cancelled-unstarted-tool-call",
+        },
       });
       current = await this.store.transaction(async (tx) => {
         const stored = requireEntity(
@@ -1670,6 +1700,96 @@ export class RunExecutor {
 function requireEntity<T>(value: T | undefined, entity: string, id: string): T {
   if (value === undefined) throw new EntityNotFoundError(entity, id);
   return value;
+}
+
+function findActiveScopeOnBranch(
+  view: ContextStoreView,
+  branch: ExecutionBranch,
+) {
+  return view
+    .listExplorationScopesByRun(branch.runId)
+    .find(
+      (scope) =>
+        scope.ownerBranchId === branch.id &&
+        view.getExplorationClosureByScope(scope.id) === undefined,
+    );
+}
+
+/**
+ * Alternative-observation forks never enter a handler. Optional source IDs are
+ * filled only when a prior executed binding or valid replayed provenance exists.
+ */
+function replayedBindingEffect(
+  view: ContextStoreView,
+  observation: ToolObservation,
+): ToolBindingEffect {
+  const source = findReplaySource(view, observation);
+  if (source === undefined) {
+    return { kind: "replayed", sourceObservationId: observation.id };
+  }
+  return {
+    kind: "replayed",
+    sourceObservationId: observation.id,
+    sourceRunId: source.sourceRunId,
+    sourceCallId: source.sourceCallId,
+  };
+}
+
+function findReplaySource(
+  view: ContextStoreView,
+  observation: ToolObservation,
+): { readonly sourceRunId: string; readonly sourceCallId: string } | undefined {
+  const seen = new Set<string>();
+  let best:
+    | {
+        readonly createdAt: number;
+        readonly sourceRunId: string;
+        readonly sourceCallId: string;
+      }
+    | undefined;
+  for (const revision of view.listRevisions()) {
+    for (const blockId of revision.blockIds) {
+      if (seen.has(blockId)) continue;
+      seen.add(blockId);
+      const block = view.getBlock(blockId);
+      if (
+        block?.kind !== "tool-result" ||
+        block.observationId !== observation.id ||
+        block.origin.effect.kind !== "executed"
+      ) {
+        continue;
+      }
+      const branch = view.getBranch(block.origin.branchId);
+      if (branch === undefined) continue;
+      if (best === undefined || block.createdAt < best.createdAt) {
+        best = {
+          createdAt: block.createdAt,
+          sourceRunId: branch.runId,
+          sourceCallId: block.callId,
+        };
+      }
+    }
+  }
+  if (best !== undefined) {
+    return {
+      sourceRunId: best.sourceRunId,
+      sourceCallId: best.sourceCallId,
+    };
+  }
+  if (observation.provenance.kind !== "replayed") return undefined;
+  if (
+    findToolCallInRun(
+      view,
+      observation.provenance.sourceRunId,
+      observation.provenance.sourceCallId,
+    ) === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    sourceRunId: observation.provenance.sourceRunId,
+    sourceCallId: observation.provenance.sourceCallId,
+  };
 }
 
 function serializedError(error: unknown): SerializedError {

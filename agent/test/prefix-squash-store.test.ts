@@ -109,7 +109,7 @@ describe("Prefix Squash persistence invariants", () => {
       readonly prefixCheckpoints?: readonly unknown[];
       readonly prefixSquashes?: readonly unknown[];
     };
-    expect(persisted.schemaVersion).toBe(5);
+    expect(persisted.schemaVersion).toBe(6);
     expect(persisted.prefixCheckpoints).toHaveLength(1);
     expect(persisted.prefixSquashes).toHaveLength(1);
   });

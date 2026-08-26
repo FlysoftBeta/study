@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 describe("JsonContextStore", () => {
-  it("explicitly migrates schemaVersion 1 snapshots to version 5", async () => {
+  it("explicitly migrates schemaVersion 1 snapshots to version 6", async () => {
     const directory = await mkdtemp(join(tmpdir(), "context-migration-"));
     temporaryDirectories.push(directory);
     const file = join(directory, "context.json");
@@ -82,7 +82,7 @@ describe("JsonContextStore", () => {
     const saved = JSON.parse(await readFile(file, "utf8")) as {
       readonly schemaVersion?: unknown;
     };
-    expect(saved.schemaVersion).toBe(5);
+    expect(saved.schemaVersion).toBe(6);
   });
 
   it("explicitly migrates schemaVersion 2 Branches and empty Prefix Squash collections", async () => {
@@ -118,7 +118,7 @@ describe("JsonContextStore", () => {
 
     const migrated = await JsonContextStore.open(file);
     expect(await migrated.exportSnapshot()).toMatchObject({
-      schemaVersion: 5,
+      schemaVersion: 6,
       prefixCheckpoints: [],
       prefixSquashes: [],
       explorationScopes: [],
@@ -189,7 +189,7 @@ describe("JsonContextStore", () => {
 
     const migrated = await JsonContextStore.open(file);
     const snapshot = await migrated.exportSnapshot();
-    expect(snapshot.schemaVersion).toBe(5);
+    expect(snapshot.schemaVersion).toBe(6);
     expect(snapshot.observations[0]?.provenance).toEqual({
       kind: "executed",
       toolName: "legacy-tool",
@@ -200,7 +200,7 @@ describe("JsonContextStore", () => {
     expect(
       (JSON.parse(await readFile(file, "utf8")) as { schemaVersion: number })
         .schemaVersion,
-    ).toBe(5);
+    ).toBe(6);
   });
 
   it("keeps the last complete snapshot when a later atomic write fails", async () => {

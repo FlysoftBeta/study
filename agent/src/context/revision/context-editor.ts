@@ -28,11 +28,17 @@ import type {
   ToolCallId,
 } from "../model/ids.js";
 import type { Reminder, ReminderDelivery } from "../model/reminder.js";
+import {
+  isToolBindingEffect,
+  type ToolBindingEffect,
+} from "../model/tool-binding.js";
 import type { ContextStore, ContextStoreTx } from "../store/context-store.js";
 import {
   canonicalJson,
   requestFingerprint,
+  toolCallRequestFingerprint,
 } from "../tool/request-fingerprint.js";
+import { findToolCallInRun } from "../tool/observation-service.js";
 import { AnchorResolver } from "./anchor-resolver.js";
 import {
   assertCompactionPreservesToolTransactions,
@@ -513,6 +519,7 @@ export class ContextEditor {
     readonly branchId: ExecutionBranchId;
     readonly callId: ToolCallId;
     readonly observationId: ObservationId;
+    readonly bindingEffect: ToolBindingEffect;
   }): Promise<ContextRevision> {
     return this.store.transaction(async (tx) =>
       this.bindToolObservationInTransaction(tx, input),
@@ -527,6 +534,7 @@ export class ContextEditor {
       readonly branchId: ExecutionBranchId;
       readonly callId: ToolCallId;
       readonly observationId: ObservationId;
+      readonly bindingEffect: ToolBindingEffect;
     },
   ): ContextRevision {
     const base = tx.getRevision(input.baseRevisionId);
@@ -567,13 +575,22 @@ export class ContextEditor {
         observation.requestFingerprint,
       );
     }
+    assertTrustedBindingEffect(tx, {
+      call,
+      observation,
+      bindingEffect: input.bindingEffect,
+    });
     const [result] = this.createBlocks(tx, [
       {
         kind: "tool-result",
         callId: input.callId,
         observationId: input.observationId,
         resultKind: observation.resultKind,
-        origin: { kind: "tool-binding", branchId: input.branchId },
+        origin: {
+          kind: "tool-binding",
+          branchId: input.branchId,
+          effect: structuredClone(input.bindingEffect),
+        },
       },
     ]);
     if (result === undefined) {
@@ -749,5 +766,67 @@ export class ContextEditor {
       operation: structuredClone(operation),
       createdAt: this.clock.now(),
     };
+  }
+}
+
+function assertTrustedBindingEffect(
+  view: ContextStoreTx,
+  input: {
+    readonly call: ToolCallBlock;
+    readonly observation: {
+      readonly id: string;
+      readonly requestFingerprint: string;
+      readonly provenance: { readonly kind: string };
+    };
+    readonly bindingEffect: ToolBindingEffect;
+  },
+): void {
+  if (!isToolBindingEffect(input.bindingEffect)) {
+    throw new ContextInvariantError(
+      "Tool Result binding effect is missing or malformed.",
+      { callId: input.call.callId },
+    );
+  }
+  const effect = input.bindingEffect;
+  if (effect.kind !== "replayed") return;
+  if (effect.sourceObservationId !== input.observation.id) {
+    throw new ContextInvariantError(
+      "Replayed binding sourceObservationId must equal the bound Observation.",
+      {
+        sourceObservationId: effect.sourceObservationId,
+        observationId: input.observation.id,
+      },
+    );
+  }
+  if (effect.sourceRunId === undefined || effect.sourceCallId === undefined) {
+    return;
+  }
+  const sourceCall = findToolCallInRun(
+    view,
+    effect.sourceRunId,
+    effect.sourceCallId,
+  );
+  if (sourceCall === undefined) {
+    throw new ContextInvariantError(
+      "Replayed binding sourceCallId does not belong to sourceRunId.",
+      {
+        sourceRunId: effect.sourceRunId,
+        sourceCallId: effect.sourceCallId,
+      },
+    );
+  }
+  if (
+    input.observation.provenance.kind === "synthetic" ||
+    input.observation.provenance.kind === "context-control"
+  ) {
+    return;
+  }
+  const sourceExpected = toolCallRequestFingerprint(sourceCall);
+  if (sourceExpected !== input.observation.requestFingerprint) {
+    throw new ObservationMismatchError(
+      effect.sourceCallId,
+      sourceExpected,
+      input.observation.requestFingerprint,
+    );
   }
 }

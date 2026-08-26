@@ -1,6 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { ContextInvariantError, StoreConflictError } from "../errors.js";
-import type { ContextBlock } from "../model/block.js";
+import type {
+  ContextBlock,
+  ToolCallBlock,
+  ToolResultBlock,
+} from "../model/block.js";
 import type { ContextRevision } from "../model/context-revision.js";
 import type {
   ContextMaintenanceAttempt,
@@ -24,12 +28,15 @@ import type {
   PrefixSquashRecord,
 } from "../model/prefix-squash.js";
 import type { SafePoint, Steer } from "../model/steer.js";
+import { isToolBindingEffect } from "../model/tool-binding.js";
 import type { ToolObservation } from "../model/tool-observation.js";
 import { validateBranchContextCoherence } from "../revision/context-validator.js";
 import {
   isRevisionAncestor,
   revisionPath,
 } from "../revision/revision-lineage.js";
+import { findToolCallInRun } from "../tool/observation-service.js";
+import { toolCallRequestFingerprint } from "../tool/request-fingerprint.js";
 import {
   emptyStoreSnapshot,
   type ContextStore,
@@ -772,9 +779,65 @@ function requireReference(condition: boolean, message: string): void {
   }
 }
 
+function observationAllowsFingerprintMismatch(
+  observation: ToolObservation,
+): boolean {
+  return (
+    observation.provenance.kind === "synthetic" ||
+    observation.provenance.kind === "context-control"
+  );
+}
+
+function assertToolResultBindingReferences(
+  view: ContextStoreView,
+  block: ToolResultBlock,
+  call: ToolCallBlock,
+  observation: ToolObservation,
+): void {
+  requireReference(
+    block.callId === call.callId &&
+      block.observationId === observation.id &&
+      block.resultKind === observation.resultKind,
+    "tool result binding identities are inconsistent",
+  );
+  if (!observationAllowsFingerprintMismatch(observation)) {
+    requireReference(
+      toolCallRequestFingerprint(call) === observation.requestFingerprint,
+      "tool result observation is incompatible with its Call",
+    );
+  }
+  const effect = block.origin.effect;
+  if (effect.kind !== "replayed") return;
+  requireReference(
+    effect.sourceObservationId === block.observationId,
+    "replayed binding sourceObservationId does not match the bound Observation",
+  );
+  if (effect.sourceRunId === undefined || effect.sourceCallId === undefined) {
+    return;
+  }
+  const sourceCall = findToolCallInRun(
+    view,
+    effect.sourceRunId,
+    effect.sourceCallId,
+  );
+  requireReference(
+    sourceCall !== undefined,
+    "replayed sourceCallId does not belong to sourceRunId",
+  );
+  if (
+    sourceCall !== undefined &&
+    !observationAllowsFingerprintMismatch(observation)
+  ) {
+    requireReference(
+      toolCallRequestFingerprint(sourceCall) === observation.requestFingerprint,
+      "replayed source Call is incompatible with the Observation",
+    );
+  }
+}
+
 /** Verifies persisted cross-entity references before a snapshot becomes visible. */
 export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
-  requireReference(snapshot.schemaVersion === 5, "unsupported schema version");
+  requireReference(snapshot.schemaVersion === 6, "unsupported schema version");
   const ids = (values: readonly { readonly id: string }[]): Set<string> =>
     new Set(values.map((value) => value.id));
   const conversationIds = ids(snapshot.conversations);
@@ -1218,6 +1281,15 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     new Set(activeScopeOwners).size === activeScopeOwners.length,
     "Execution Branch has more than one active Exploration Scope",
   );
+  for (const ownerId of activeScopeOwners) {
+    const owner = branchesById.get(ownerId);
+    requireReference(
+      owner !== undefined &&
+        owner.state.kind !== "completed" &&
+        owner.state.kind !== "failed",
+      "terminal Branch owns an active Exploration Scope",
+    );
+  }
   for (const scope of snapshot.explorationScopes) {
     const owner = branchesById.get(scope.ownerBranchId);
     const checkpoint = checkpointsById.get(scope.checkpointId);
@@ -1683,6 +1755,30 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
         branchIds.has(block.origin.branchId),
         "tool result branch missing",
       );
+      requireReference(
+        isToolBindingEffect(block.origin.effect),
+        "tool result binding effect is invalid",
+      );
+      const observation = snapshot.observations.find(
+        (candidate) => candidate.id === block.observationId,
+      );
+      const ownerBranch = branchesById.get(block.origin.branchId);
+      const call =
+        ownerBranch === undefined
+          ? undefined
+          : findToolCallInRun(snapshotView, ownerBranch.runId, block.callId);
+      requireReference(
+        call !== undefined,
+        "tool result call is missing from its binding Branch Run",
+      );
+      if (observation !== undefined && call !== undefined) {
+        assertToolResultBindingReferences(
+          snapshotView,
+          block,
+          call,
+          observation,
+        );
+      }
     } else if (block.kind === "steer") {
       requireReference(
         steerIds.has(block.steerId),

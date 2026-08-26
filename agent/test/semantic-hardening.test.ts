@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,10 +7,12 @@ import {
   CLOSE_EXPLORATION_TOOL_NAME,
   ContextEngine,
   ContextInvariantError,
+  ActiveExplorationScopePreventsBranchTerminalError,
   ExplorationSquashEffectsUnverifiedError,
   GenericContextRenderer,
   InMemoryContextStore,
   JsonContextStore,
+  LEGACY_V5_TOOL_BINDING_EFFECT_REASON,
   ModelCompactionSummaryGenerator,
   MonotonicIdGenerator,
   OPEN_EXPLORATION_TOOL_NAME,
@@ -24,6 +26,7 @@ import {
   type ContextMeasurement,
   type ContextSizer,
   type ModelOutput,
+  type ToolBindingEffect,
   type ToolObservation,
 } from "../src/index.js";
 import { startedRoot, TestClock } from "./helpers.js";
@@ -187,6 +190,7 @@ async function appendAuditedToolCall(input: {
   readonly callId: string;
   readonly toolRevision?: string;
   readonly provenance: ToolObservation["provenance"];
+  readonly bindingEffect?: ToolBindingEffect;
 }) {
   const toolRevision = input.toolRevision ?? "1";
   const prepared = await input.engine.prepareModelCall(input.branchId);
@@ -215,8 +219,38 @@ async function appendAuditedToolCall(input: {
     branchId: input.branchId,
     callId: input.callId,
     observationId: observation.id,
+    ...(input.bindingEffect === undefined
+      ? {}
+      : { bindingEffect: input.bindingEffect }),
   });
   return observation;
+}
+
+async function compactFirstToolTransaction(
+  engine: ContextEngine,
+  branchId: string,
+) {
+  const branch = await engine.getBranch(branchId);
+  const revision = await engine.getContextRevision(branch.contextRevisionId);
+  const blocks = await Promise.all(
+    revision.blockIds.map((id) => engine.getBlock(id)),
+  );
+  const call = blocks.find((block) => block.kind === "tool-call");
+  const result =
+    call === undefined
+      ? undefined
+      : blocks.find(
+          (block) =>
+            block.kind === "tool-result" && block.callId === call.callId,
+        );
+  if (call === undefined || result === undefined) {
+    throw new Error("expected a Tool Call/Result transaction to compact");
+  }
+  return engine.compactBranch({
+    branchId,
+    range: { fromBlockId: call.id, throughBlockId: result.id },
+    summary: { content: "compacted tool transaction into historical summary" },
+  });
 }
 
 async function appendSemanticToolHistory(
@@ -411,6 +445,11 @@ describe("cross-module semantic hardening", () => {
         executionId: "legacy-execution",
         effectClassification: "idempotent",
       },
+      bindingEffect: {
+        kind: "executed",
+        classification: "idempotent",
+        executionId: "legacy-execution",
+      },
     });
 
     await expect(
@@ -446,6 +485,11 @@ describe("cross-module semantic hardening", () => {
         executionId: "mismatched-revision",
         effectClassification: "read-only",
       } satisfies ToolObservation["provenance"],
+      {
+        kind: "executed",
+        classification: "read-only",
+        executionId: "mismatched-revision",
+      } satisfies ToolBindingEffect,
     ],
     [
       "legacy missing classification",
@@ -455,8 +499,9 @@ describe("cross-module semantic hardening", () => {
         toolRevision: "1",
         executionId: "legacy-unclassified",
       } satisfies ToolObservation["provenance"],
+      undefined,
     ],
-  ])("fails closed for %s", async (_label, provenance) => {
+  ])("fails closed for %s", async (_label, provenance, bindingEffect) => {
     const data = runtimeFixture([]);
     const opened = await openManualScope(data.engine);
     await appendAuditedToolCall({
@@ -464,6 +509,7 @@ describe("cross-module semantic hardening", () => {
       branchId: opened.root.branchId,
       callId: "unknown-effect",
       provenance,
+      ...(bindingEffect === undefined ? {} : { bindingEffect }),
     });
     await expect(
       data.engine.closeExplorationScope({
@@ -611,6 +657,10 @@ describe("cross-module semantic hardening", () => {
         effectClassification: "idempotent",
         policyCode: "EXPLORATION_TOOL_NOT_READ_ONLY",
       },
+      bindingEffect: {
+        kind: "policy-blocked",
+        policyCode: "EXPLORATION_TOOL_NOT_READ_ONLY",
+      },
     });
     const unsafe = await openManualScope(first);
     await appendAuditedToolCall({
@@ -623,6 +673,11 @@ describe("cross-module semantic hardening", () => {
         toolRevision: "1",
         executionId: "persisted-write",
         effectClassification: "idempotent",
+      },
+      bindingEffect: {
+        kind: "executed",
+        classification: "idempotent",
+        executionId: "persisted-write",
       },
     });
 
@@ -929,10 +984,31 @@ describe("cross-module semantic hardening", () => {
     const opened = await openManualScope(data.engine);
     await expect(
       data.engine.completeBranch(opened.root.branchId),
-    ).rejects.toBeInstanceOf(StoreConflictError);
+    ).rejects.toMatchObject({
+      code: "ACTIVE_EXPLORATION_SCOPE_PREVENTS_BRANCH_COMPLETION",
+      details: {
+        branchId: opened.root.branchId,
+        scopeId: opened.scope.id,
+      },
+    });
+    await expect(
+      data.engine.completeBranch(opened.root.branchId),
+    ).rejects.toBeInstanceOf(ActiveExplorationScopePreventsBranchTerminalError);
     expect(
       (await data.engine.getBranch(opened.root.branchId)).state.kind,
     ).not.toBe("completed");
+    expect(
+      await data.engine.getActiveExplorationScope(opened.root.branchId),
+    ).toEqual(opened.scope);
+    await data.engine.closeExplorationScope({
+      scopeId: opened.scope.id,
+      sourceBranchId: opened.root.branchId,
+      disposition: "keep",
+      requestId: "keep-before-complete",
+    });
+    await expect(
+      data.engine.completeBranch(opened.root.branchId),
+    ).resolves.toMatchObject({ state: { kind: "completed" } });
   });
 
   it("round-trips the automatic keep actor and reason", async () => {
@@ -1152,5 +1228,481 @@ describe("cross-module semantic hardening", () => {
       status: "cancelled",
       failure: { code: "RUNTIME_ABORTED_BEFORE_GENERATION" },
     });
+  });
+
+  it("compaction cannot erase executed idempotent binding evidence", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "compact-unsafe-effect-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const firstStore = await JsonContextStore.open(file);
+    const first = new ContextEngine({
+      store: firstStore,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const opened = await openManualScope(first);
+    await appendAuditedToolCall({
+      engine: first,
+      branchId: opened.root.branchId,
+      callId: "compacted-write",
+      provenance: {
+        kind: "executed",
+        toolName: "write-service",
+        toolRevision: "1",
+        executionId: "compacted-write-exec",
+        effectClassification: "idempotent",
+      },
+      bindingEffect: {
+        kind: "executed",
+        classification: "idempotent",
+        executionId: "compacted-write-exec",
+      },
+    });
+    await compactFirstToolTransaction(first, opened.root.branchId);
+    const visible = await first.getContextRevision(
+      (await first.getBranch(opened.root.branchId)).contextRevisionId,
+    );
+    expect(
+      (
+        await Promise.all(visible.blockIds.map((id) => first.getBlock(id)))
+      ).some((block) => block.kind === "tool-result"),
+    ).toBe(false);
+
+    await expect(
+      first.closeExplorationScope({
+        scopeId: opened.scope.id,
+        sourceBranchId: opened.root.branchId,
+        disposition: "squash",
+        retainedSummary: "compaction must not wash away the write",
+        externalEffectsAssertion: "none-or-read-only",
+        requestId: "squash-after-compact",
+      }),
+    ).rejects.toBeInstanceOf(ExplorationSquashEffectsUnverifiedError);
+    expect(await first.getActiveExplorationScope(opened.root.branchId)).toEqual(
+      opened.scope,
+    );
+
+    const reopened = new ContextEngine({
+      store: await JsonContextStore.open(file),
+    });
+    await expect(
+      reopened.closeExplorationScope({
+        scopeId: opened.scope.id,
+        sourceBranchId: opened.root.branchId,
+        disposition: "squash",
+        retainedSummary: "reopen still sees the compacted write",
+        externalEffectsAssertion: "none-or-read-only",
+        requestId: "squash-after-compact-reopen",
+      }),
+    ).rejects.toBeInstanceOf(ExplorationSquashEffectsUnverifiedError);
+    await expect(
+      reopened.closeExplorationScope({
+        scopeId: opened.scope.id,
+        sourceBranchId: opened.root.branchId,
+        disposition: "keep",
+        requestId: "keep-after-compact-reopen",
+      }),
+    ).resolves.toMatchObject({ disposition: "keep" });
+  });
+
+  it("safe binding evidence still authorizes squash after repeated compaction", async () => {
+    const data = runtimeFixture([
+      openOutput(),
+      {
+        toolCalls: [
+          {
+            id: "read-once",
+            name: "read-service",
+            arguments: { key: "fact" },
+            toolRevision: "7",
+          },
+        ],
+      },
+      {
+        toolCalls: [
+          {
+            id: "blocked-write",
+            name: "write-service",
+            arguments: { value: 1 },
+            toolRevision: "1",
+          },
+        ],
+      },
+    ]);
+    const tools = new ToolRegistry();
+    tools.register({
+      name: "read-service",
+      revision: "7",
+      retryMode: "read-only",
+      async execute() {
+        return { kind: "success", content: { fact: "safe" } };
+      },
+    });
+    tools.register({
+      name: "write-service",
+      revision: "1",
+      retryMode: "idempotent",
+      async execute() {
+        throw new Error("idempotent handler must not run");
+      },
+    });
+    const root = await startedRoot(data.engine);
+    await expect(
+      new AgentRuntime({
+        contextEngine: data.engine,
+        tools,
+        contextControl: { exploration: "enabled" },
+      }).runBranch({
+        branchId: root.branchId,
+        budget: { maxModelCalls: 3 },
+      }),
+    ).resolves.toMatchObject({ status: "budget-exhausted" });
+
+    const replaySource = (await data.store.exportSnapshot()).observations.find(
+      (observation) => observation.provenance.kind === "executed",
+    );
+    if (replaySource === undefined)
+      throw new Error("missing executed observation");
+    const preparedReplay = await data.engine.prepareModelCall(root.branchId);
+    await data.engine.commitModelOutput({
+      modelCallId: preparedReplay.modelCall.id,
+      output: {
+        toolCalls: [
+          {
+            id: "replay-same-read",
+            name: "read-service",
+            arguments: { key: "fact" },
+            toolRevision: "7",
+          },
+        ],
+      },
+    });
+    await data.engine.commitToolObservation({
+      branchId: root.branchId,
+      callId: "replay-same-read",
+      observationId: replaySource.id,
+      bindingEffect: {
+        kind: "replayed",
+        sourceObservationId: replaySource.id,
+        sourceRunId: root.runId,
+        sourceCallId: "read-once",
+      },
+    });
+
+    await compactFirstToolTransaction(data.engine, root.branchId);
+    await compactFirstToolTransaction(data.engine, root.branchId);
+    const scope = await data.engine.getActiveExplorationScope(root.branchId);
+    if (scope === null) throw new Error("expected active scope");
+    await expect(
+      data.engine.closeExplorationScope({
+        scopeId: scope.id,
+        sourceBranchId: root.branchId,
+        disposition: "squash",
+        retainedSummary: "safe compacted exploration residue",
+        externalEffectsAssertion: "none-or-read-only",
+        requestId: "squash-after-safe-compactions",
+      }),
+    ).resolves.toMatchObject({ disposition: "squash" });
+  });
+
+  it("replaying an executed idempotent Observation is squashable on the new Trace", async () => {
+    let handlerCalls = 0;
+    const tools = new ToolRegistry();
+    tools.register({
+      name: "write-service",
+      revision: "1",
+      retryMode: "idempotent",
+      async execute() {
+        handlerCalls += 1;
+        return { kind: "success", content: { written: true } };
+      },
+    });
+    const directory = await mkdtemp(join(tmpdir(), "replay-binding-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const store = await JsonContextStore.open(file);
+    const engine = new ContextEngine({
+      store,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const runtime = new AgentRuntime({ contextEngine: engine, tools });
+
+    const traceA = await startedRoot(engine);
+    const checkpointA = await engine.createPrefixCheckpoint({
+      branchId: traceA.branchId,
+    });
+    const preparedA = await engine.prepareModelCall(traceA.branchId);
+    await engine.commitModelOutput({
+      modelCallId: preparedA.modelCall.id,
+      output: {
+        toolCalls: [
+          {
+            id: "write-original",
+            name: "write-service",
+            arguments: { value: 9 },
+            toolRevision: "1",
+          },
+        ],
+      },
+    });
+    await runtime.runBranch({
+      branchId: traceA.branchId,
+      budget: { maxModelCalls: 0, maxToolCalls: 1 },
+    });
+    expect(handlerCalls).toBe(1);
+    const original = (await store.exportSnapshot()).observations.find(
+      (observation) => observation.provenance.kind === "executed",
+    );
+    if (original === undefined) throw new Error("missing original observation");
+    expect(original.provenance).toMatchObject({
+      kind: "executed",
+      effectClassification: "idempotent",
+    });
+
+    const traceB = await startedRoot(engine);
+    const checkpointB = await engine.createPrefixCheckpoint({
+      branchId: traceB.branchId,
+    });
+    const scopeB = await engine.openExplorationScope({
+      branchId: traceB.branchId,
+      checkpointId: checkpointB.id,
+      goal: "compare a reused observation",
+      requestId: "open-replay-trace",
+    });
+    const preparedB = await engine.prepareModelCall(traceB.branchId);
+    await engine.commitModelOutput({
+      modelCallId: preparedB.modelCall.id,
+      output: {
+        toolCalls: [
+          {
+            id: "write-replay",
+            name: "write-service",
+            arguments: { value: 9 },
+            toolRevision: "1",
+          },
+        ],
+      },
+    });
+    const replayedBranch = await engine.branchWithToolObservation({
+      sourceBranchId: traceB.branchId,
+      callId: "write-replay",
+      observationId: original.id,
+    });
+    expect(handlerCalls).toBe(1);
+    const replayedRevision = await engine.getContextRevision(
+      replayedBranch.contextRevisionId,
+    );
+    const replayedResult = (
+      await Promise.all(
+        replayedRevision.blockIds.map((id) => engine.getBlock(id)),
+      )
+    ).find((block) => block.kind === "tool-result");
+    expect(replayedResult).toMatchObject({
+      observationId: original.id,
+      origin: {
+        kind: "tool-binding",
+        effect: {
+          kind: "replayed",
+          sourceObservationId: original.id,
+          sourceRunId: traceA.runId,
+          sourceCallId: "write-original",
+        },
+      },
+    });
+    expect((await engine.getObservation(original.id)).provenance).toMatchObject(
+      {
+        kind: "executed",
+        effectClassification: "idempotent",
+        executionId:
+          original.provenance.kind === "executed"
+            ? original.provenance.executionId
+            : "",
+      },
+    );
+    await engine.commitToolObservation({
+      branchId: traceB.branchId,
+      callId: "write-replay",
+      observationId: original.id,
+      bindingEffect: {
+        kind: "replayed",
+        sourceObservationId: original.id,
+        sourceRunId: traceA.runId,
+        sourceCallId: "write-original",
+      },
+    });
+    await expect(
+      engine.closeExplorationScope({
+        scopeId: scopeB.id,
+        sourceBranchId: traceB.branchId,
+        disposition: "squash",
+        retainedSummary: "reused observation had no current-handler effect",
+        externalEffectsAssertion: "none-or-read-only",
+        requestId: "squash-replay-trace",
+      }),
+    ).resolves.toMatchObject({ disposition: "squash" });
+
+    const scopeA = await engine.openExplorationScope({
+      branchId: traceA.branchId,
+      checkpointId: checkpointA.id,
+      goal: "the original write remains unsafe to squash",
+      requestId: "open-original-write",
+    });
+    await expect(
+      engine.closeExplorationScope({
+        scopeId: scopeA.id,
+        sourceBranchId: traceA.branchId,
+        disposition: "squash",
+        retainedSummary: "original execution still happened",
+        externalEffectsAssertion: "none-or-read-only",
+        requestId: "reject-original-write",
+      }),
+    ).rejects.toBeInstanceOf(ExplorationSquashEffectsUnverifiedError);
+
+    const reopened = new ContextEngine({
+      store: await JsonContextStore.open(file),
+    });
+    const reopenedResult = (
+      await Promise.all(
+        (
+          await reopened.getContextRevision(replayedBranch.contextRevisionId)
+        ).blockIds.map((id) => reopened.getBlock(id)),
+      )
+    ).find((block) => block.kind === "tool-result");
+    expect(reopenedResult).toMatchObject({
+      origin: {
+        effect: {
+          kind: "replayed",
+          sourceRunId: traceA.runId,
+          sourceCallId: "write-original",
+        },
+      },
+    });
+    expect((await reopened.getObservation(original.id)).provenance.kind).toBe(
+      "executed",
+    );
+  });
+
+  it("migrates v5 Tool Result bindings to unknown and fail-closes squash", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "legacy-unknown-binding-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const sourceStore = new InMemoryContextStore();
+    const source = new ContextEngine({
+      store: sourceStore,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const opened = await openManualScope(source);
+    await appendAuditedToolCall({
+      engine: source,
+      branchId: opened.root.branchId,
+      callId: "legacy-unknown",
+      provenance: {
+        kind: "executed",
+        toolName: "write-service",
+        toolRevision: "1",
+        executionId: "legacy-unknown-exec",
+        effectClassification: "read-only",
+      },
+      bindingEffect: {
+        kind: "executed",
+        classification: "read-only",
+        executionId: "legacy-unknown-exec",
+      },
+    });
+    const current = await sourceStore.exportSnapshot();
+    await writeFile(
+      file,
+      JSON.stringify({
+        ...current,
+        schemaVersion: 5,
+        blocks: current.blocks.map((block) => {
+          if (block.kind !== "tool-result") return block;
+          return {
+            ...block,
+            origin: {
+              kind: "tool-binding",
+              branchId: block.origin.branchId,
+            },
+          };
+        }),
+      }),
+      "utf8",
+    );
+
+    const migrated = await JsonContextStore.open(file);
+    const snapshot = await migrated.exportSnapshot();
+    expect(snapshot.schemaVersion).toBe(6);
+    const migratedResult = snapshot.blocks.find(
+      (block) => block.kind === "tool-result",
+    );
+    expect(migratedResult).toMatchObject({
+      origin: {
+        effect: {
+          kind: "unknown",
+          reason: LEGACY_V5_TOOL_BINDING_EFFECT_REASON,
+        },
+      },
+    });
+    expect(snapshot.observations[0]?.provenance).toMatchObject({
+      kind: "executed",
+      effectClassification: "read-only",
+    });
+
+    const engine = new ContextEngine({ store: migrated });
+    await expect(
+      engine.closeExplorationScope({
+        scopeId: opened.scope.id,
+        sourceBranchId: opened.root.branchId,
+        disposition: "squash",
+        retainedSummary: "legacy unknown must not squash",
+        externalEffectsAssertion: "none-or-read-only",
+        requestId: "reject-legacy-unknown",
+      }),
+    ).rejects.toBeInstanceOf(ExplorationSquashEffectsUnverifiedError);
+    await expect(
+      engine.closeExplorationScope({
+        scopeId: opened.scope.id,
+        sourceBranchId: opened.root.branchId,
+        disposition: "abandon",
+        requestId: "abandon-legacy-unknown",
+      }),
+    ).resolves.toMatchObject({ disposition: "abandon" });
+  });
+
+  it("rejects direct Branch failure while an Exploration Scope is active", async () => {
+    const data = runtimeFixture([]);
+    const opened = await openManualScope(data.engine);
+    await expect(
+      data.engine.failBranch({
+        branchId: opened.root.branchId,
+        error: { name: "TestError", message: "must not fail with a Scope" },
+      }),
+    ).rejects.toMatchObject({
+      code: "ACTIVE_EXPLORATION_SCOPE_PREVENTS_BRANCH_FAILURE",
+      details: {
+        branchId: opened.root.branchId,
+        scopeId: opened.scope.id,
+      },
+    });
+    expect(
+      (await data.engine.getBranch(opened.root.branchId)).state.kind,
+    ).not.toBe("failed");
+    expect(
+      await data.engine.getActiveExplorationScope(opened.root.branchId),
+    ).toEqual(opened.scope);
+    await data.engine.closeExplorationScope({
+      scopeId: opened.scope.id,
+      sourceBranchId: opened.root.branchId,
+      disposition: "abandon",
+      requestId: "abandon-before-fail",
+    });
+    await expect(
+      data.engine.failBranch({
+        branchId: opened.root.branchId,
+        error: { name: "TestError", message: "must not fail with a Scope" },
+      }),
+    ).resolves.toMatchObject({ state: { kind: "failed" } });
   });
 });

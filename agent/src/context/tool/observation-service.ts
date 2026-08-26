@@ -103,3 +103,21 @@ export class ObservationService {
     return call;
   }
 }
+
+/** Resolves a Tool Call that was produced by a Model Call of this Run. */
+export function findToolCallInRun(
+  view: ContextStoreView,
+  runId: string,
+  callId: string,
+): ToolCallBlock | undefined {
+  if (view.getRun(runId) === undefined) return undefined;
+  for (const modelCall of view.listModelCallsByRun(runId)) {
+    for (const blockId of modelCall.outputBlockIds) {
+      const block = view.getBlock(blockId);
+      if (block?.kind === "tool-call" && block.callId === callId) {
+        return block;
+      }
+    }
+  }
+  return undefined;
+}

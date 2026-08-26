@@ -6,6 +6,7 @@ import type {
   ObservationId,
   ToolCallId,
 } from "../../context/model/ids.js";
+import type { ToolBindingEffect } from "../../context/model/tool-binding.js";
 import type {
   SerializedToolError,
   ToolExecutionResult,
@@ -84,6 +85,10 @@ export class ToolExecutor {
           kind: "synthetic",
           reason: "exact Tool name/revision is unavailable",
         },
+        bindingEffect: {
+          kind: "unknown",
+          reason: "exact-tool-definition-unavailable",
+        },
       });
       return { kind: "error", callId: call.callId, observationId, error };
     }
@@ -116,6 +121,16 @@ export class ToolExecutor {
                 reason:
                   "active Exploration recovered an indeterminate tool-running Call; the handler was not re-entered",
               },
+        bindingEffect:
+          input.state === "pending"
+            ? {
+                kind: "policy-blocked",
+                policyCode: EXPLORATION_TOOL_NOT_READ_ONLY,
+              }
+            : {
+                kind: "unknown",
+                reason: "recovered-indeterminate-tool-running-call",
+              },
       });
       return { kind: "error", callId: call.callId, observationId, error };
     }
@@ -144,6 +159,11 @@ export class ToolExecutor {
       executionId: idempotencyKey,
       effectClassification: definition.retryMode,
     };
+    const executedBinding: ToolBindingEffect = {
+      kind: "executed",
+      classification: definition.retryMode,
+      executionId: idempotencyKey,
+    };
 
     switch (result.kind) {
       case "success": {
@@ -153,6 +173,7 @@ export class ToolExecutor {
           content: result.content,
           resultKind: "success",
           provenance: executionProvenance,
+          bindingEffect: executedBinding,
         });
         return { kind: "success", callId: call.callId, observationId };
       }
@@ -163,6 +184,7 @@ export class ToolExecutor {
           content: result.error,
           resultKind: "error",
           provenance: executionProvenance,
+          bindingEffect: executedBinding,
         });
         return {
           kind: "error",
@@ -178,6 +200,7 @@ export class ToolExecutor {
           content: { cancelled: true, reason: result.reason },
           resultKind: "cancelled",
           provenance: executionProvenance,
+          bindingEffect: executedBinding,
         });
         return {
           kind: "cancelled",
@@ -225,6 +248,7 @@ export class ToolExecutor {
     readonly provenance: Parameters<
       ContextEngine["recordToolObservation"]
     >[0]["provenance"];
+    readonly bindingEffect: ToolBindingEffect;
   }): Promise<ObservationId> {
     const observation = await this.contextEngine.recordToolObservation({
       toolName: input.call.toolName,
@@ -241,6 +265,7 @@ export class ToolExecutor {
       branchId: input.branchId,
       callId: input.call.callId,
       observationId: observation.id,
+      bindingEffect: input.bindingEffect,
     });
     return observation.id;
   }

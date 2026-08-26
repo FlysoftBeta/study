@@ -75,6 +75,7 @@ import type {
   PrefixSquashResult,
 } from "../model/prefix-squash.js";
 import type { Steer } from "../model/steer.js";
+import type { ToolBindingEffect } from "../model/tool-binding.js";
 import type {
   NewToolObservation,
   ToolObservation,
@@ -505,6 +506,7 @@ export class ContextEngine {
     readonly branchId: ExecutionBranchId;
     readonly callId: string;
     readonly observationId: ObservationId;
+    readonly bindingEffect?: ToolBindingEffect;
   }): Promise<ExecutionBranch> {
     return this.executor.commitToolObservation(input);
   }

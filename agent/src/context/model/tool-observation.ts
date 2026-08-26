@@ -3,7 +3,12 @@ import type { ObservationId, RunId, ToolCallId } from "./ids.js";
 /** Persisted effect classification used to audit whether discarded work was read-only. */
 export type ToolEffectClassification = "read-only" | "idempotent";
 
-/** Reusable outcome observed from a tool request, separate from any call binding. */
+/**
+ * Reusable outcome observed from a tool request, separate from any call binding.
+ * `provenance` records how this result record was first produced. Whether a later
+ * Tool Call executed a handler is `ToolBindingEffect` on the Tool Result Block,
+ * not a permanent property of this Observation.
+ */
 export interface ToolObservation {
   readonly id: ObservationId;
   readonly requestFingerprint: string;

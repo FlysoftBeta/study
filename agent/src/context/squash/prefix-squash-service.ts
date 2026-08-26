@@ -25,7 +25,10 @@ import {
 } from "../model/prefix-squash.js";
 import type { ContextEditor } from "../revision/context-editor.js";
 import { ContextValidator } from "../revision/context-validator.js";
-import { revisionPath } from "../revision/revision-lineage.js";
+import {
+  revisionOperationTouchedBlockIds,
+  revisionPath,
+} from "../revision/revision-lineage.js";
 import type { BranchOperationCoordinator } from "../runtime/branch-operation-coordinator.js";
 import type {
   ContextStore,
@@ -479,26 +482,7 @@ export class PrefixSquashService {
 }
 
 function operationBlockIds(revision: ContextRevision): readonly string[] {
-  const operation = revision.operation;
-  switch (operation.kind) {
-    case "initial":
-      return revision.blockIds;
-    case "append":
-    case "insert":
-      return operation.insertedBlockIds;
-    case "replace":
-      return [...operation.removedBlockIds, ...operation.insertedBlockIds];
-    case "compaction":
-      return [...operation.removedBlockIds, operation.summaryBlockId];
-    case "expire-injection":
-      return operation.removedBlockIds;
-    case "bind-tool-observation":
-      return [operation.toolResultBlockId];
-    case "prefix-squash":
-      return operation.summaryBlockId === null
-        ? []
-        : [operation.summaryBlockId];
-  }
+  return revisionOperationTouchedBlockIds(revision);
 }
 
 function unique<T>(values: readonly T[]): readonly T[] {

@@ -7,7 +7,6 @@ import {
   StoreConflictError,
 } from "../errors.js";
 import type { ExecutionBranch } from "../model/execution.js";
-import type { ContextRevision } from "../model/context-revision.js";
 import type {
   ExplorationActor,
   ExplorationClosure,
@@ -24,7 +23,11 @@ import type {
 import type { ContextOperationRequest } from "../model/operation-request.js";
 import { MAX_EXPLORATION_SUMMARY_BYTES } from "../model/prefix-squash.js";
 import { ContextValidator } from "../revision/context-validator.js";
-import { isRevisionAncestor } from "../revision/revision-lineage.js";
+import {
+  collectIntroducedBlocksBetween,
+  findToolCallOnRevisionLineage,
+  isRevisionAncestor,
+} from "../revision/revision-lineage.js";
 import type { BranchOperationCoordinator } from "../runtime/branch-operation-coordinator.js";
 import type { PrefixSquashService } from "../squash/prefix-squash-service.js";
 import type {
@@ -32,7 +35,13 @@ import type {
   ContextStoreTx,
   ContextStoreView,
 } from "../store/context-store.js";
-import { canonicalJson } from "../tool/request-fingerprint.js";
+import type { ToolCallBlock, ToolResultBlock } from "../model/block.js";
+import type { ToolObservation } from "../model/tool-observation.js";
+import { findToolCallInRun } from "../tool/observation-service.js";
+import {
+  canonicalJson,
+  toolCallRequestFingerprint,
+} from "../tool/request-fingerprint.js";
 
 /** Maximum UTF-8 size accepted for a model-readable exploration goal. */
 export const MAX_EXPLORATION_GOAL_BYTES = 4 * 1024;
@@ -198,7 +207,7 @@ export class ExplorationService {
       branch.contextRevisionId,
     );
     this.validator.validateForModel(tx, revision);
-    const active = activeScope(tx, branch.id);
+    const active = findActiveExplorationScope(tx, branch.id);
     if (active !== null) {
       throw new ExplorationScopeAlreadyActiveError(branch.id, active.id);
     }
@@ -319,7 +328,7 @@ export class ExplorationService {
       this.assertSquashEffectsAreReadOnly(
         tx,
         checkpoint.contextRevisionId,
-        sourceHead,
+        sourceHead.id,
       );
     }
 
@@ -396,7 +405,7 @@ export class ExplorationService {
   ): Promise<ExplorationScope | null> {
     return this.store.read(async (view) => {
       requireEntity(view.getBranch(branchId), "branch", branchId);
-      return activeScope(view, branchId);
+      return findActiveExplorationScope(view, branchId);
     });
   }
 
@@ -405,7 +414,7 @@ export class ExplorationService {
     view: ContextStoreView,
     branchId: ExecutionBranchId,
   ): ExplorationScope | null {
-    return activeScope(view, branchId);
+    return findActiveExplorationScope(view, branchId);
   }
 
   private async openWithActor(
@@ -448,87 +457,23 @@ export class ExplorationService {
     }
   }
 
-  /** Fails closed unless every Tool transaction in the discarded suffix is proven safe. */
+  /**
+   * Audits every Tool Result binding introduced after the checkpoint, including
+   * those later hidden by Compaction. Historical summaries are not effect proof.
+   */
   private assertSquashEffectsAreReadOnly(
     view: ContextStoreView,
     checkpointRevisionId: string,
-    sourceHead: ContextRevision,
+    sourceHeadRevisionId: string,
   ): void {
-    const checkpointRevision = requireEntity(
-      view.getRevision(checkpointRevisionId),
-      "revision",
+    const introduced = collectIntroducedBlocksBetween(
+      view,
       checkpointRevisionId,
+      sourceHeadRevisionId,
     );
-    const prefixLength = checkpointRevision.blockIds.length;
-    if (
-      prefixLength > sourceHead.blockIds.length ||
-      checkpointRevision.blockIds.some(
-        (blockId, index) => sourceHead.blockIds[index] !== blockId,
-      )
-    ) {
-      throw new ExplorationSquashEffectsUnverifiedError({
-        reason: "checkpoint-is-not-an-exact-block-prefix",
-        checkpointRevisionId,
-        sourceHeadRevisionId: sourceHead.id,
-      });
-    }
-
-    const suffix = sourceHead.blockIds
-      .slice(prefixLength)
-      .map((blockId) =>
-        requireEntity(view.getBlock(blockId), "block", blockId),
-      );
-    const results = new Map(
-      suffix.flatMap((block) =>
-        block.kind === "tool-result" ? ([[block.callId, block]] as const) : [],
-      ),
-    );
-    for (const call of suffix) {
-      if (call.kind !== "tool-call") continue;
-      const result = results.get(call.callId);
-      if (result === undefined) {
-        throw unverifiedToolEffect(call, "tool-result-is-missing");
-      }
-      const observation = view.getObservation(result.observationId);
-      if (observation === undefined) {
-        throw unverifiedToolEffect(call, "observation-is-missing");
-      }
-      const provenance = observation.provenance;
-      if (provenance.kind === "context-control") {
-        if (
-          provenance.toolName === call.toolName &&
-          provenance.toolRevision === call.toolRevision &&
-          provenance.environmentIdentity === "context-engine"
-        ) {
-          continue;
-        }
-        throw unverifiedToolEffect(call, "context-control-identity-mismatch");
-      }
-      if (provenance.kind === "policy-blocked") {
-        if (
-          provenance.toolName === call.toolName &&
-          provenance.toolRevision === call.toolRevision &&
-          provenance.effectClassification === "idempotent" &&
-          provenance.policyCode === "EXPLORATION_TOOL_NOT_READ_ONLY"
-        ) {
-          continue;
-        }
-        throw unverifiedToolEffect(call, "policy-block-provenance-mismatch");
-      }
-      if (
-        provenance.kind === "executed" &&
-        provenance.toolName === call.toolName &&
-        provenance.toolRevision === call.toolRevision &&
-        provenance.effectClassification === "read-only"
-      ) {
-        continue;
-      }
-      throw unverifiedToolEffect(
-        call,
-        provenance.kind === "executed"
-          ? "execution-was-not-proven-read-only"
-          : "provenance-does-not-prove-handler-was-safe",
-      );
+    for (const item of introduced) {
+      if (item.block.kind !== "tool-result") continue;
+      assertBindingIsSafeToSquash(view, item.revisionId, item.block);
     }
   }
 }
@@ -540,16 +485,159 @@ function unverifiedToolEffect(
     readonly toolRevision: string;
   },
   reason: string,
+  extras: Readonly<Record<string, unknown>> = {},
 ): ExplorationSquashEffectsUnverifiedError {
   return new ExplorationSquashEffectsUnverifiedError({
     reason,
     callId: call.callId,
     toolName: call.toolName,
     toolRevision: call.toolRevision,
+    ...extras,
   });
 }
 
-function activeScope(
+function assertBindingIsSafeToSquash(
+  view: ContextStoreView,
+  revisionId: string,
+  result: ToolResultBlock,
+): void {
+  const call = findToolCallOnRevisionLineage(view, revisionId, result.callId);
+  if (call === undefined) {
+    throw new ExplorationSquashEffectsUnverifiedError({
+      reason: "tool-call-is-missing",
+      callId: result.callId,
+      resultBlockId: result.id,
+      revisionId,
+    });
+  }
+  const observation = view.getObservation(result.observationId);
+  if (observation === undefined) {
+    throw unverifiedToolEffect(call, "observation-is-missing", {
+      observationId: result.observationId,
+    });
+  }
+  if (
+    result.callId !== call.callId ||
+    result.observationId !== observation.id ||
+    result.resultKind !== observation.resultKind
+  ) {
+    throw unverifiedToolEffect(call, "binding-identities-are-inconsistent", {
+      resultBlockId: result.id,
+    });
+  }
+  if (
+    observation.provenance.kind !== "synthetic" &&
+    observation.provenance.kind !== "context-control" &&
+    toolCallRequestFingerprint(call) !== observation.requestFingerprint
+  ) {
+    throw unverifiedToolEffect(call, "observation-fingerprint-mismatch");
+  }
+  const effect = result.origin.effect;
+  switch (effect.kind) {
+    case "executed":
+      if (effect.classification !== "read-only") {
+        throw unverifiedToolEffect(
+          call,
+          effect.classification === "idempotent"
+            ? "execution-was-not-proven-read-only"
+            : "binding-effect-is-inconsistent",
+          { classification: effect.classification },
+        );
+      }
+      if (
+        observation.provenance.kind !== "executed" ||
+        observation.provenance.toolName !== call.toolName ||
+        observation.provenance.toolRevision !== call.toolRevision ||
+        observation.provenance.executionId !== effect.executionId ||
+        (observation.provenance.effectClassification !== undefined &&
+          observation.provenance.effectClassification !== effect.classification)
+      ) {
+        throw unverifiedToolEffect(call, "executed-binding-is-inconsistent");
+      }
+      return;
+    case "replayed":
+      assertReplayedBindingIsSafe(view, call, observation, result, effect);
+      return;
+    case "policy-blocked":
+      if (effect.policyCode !== "EXPLORATION_TOOL_NOT_READ_ONLY") {
+        throw unverifiedToolEffect(call, "policy-block-code-is-invalid");
+      }
+      if (
+        observation.provenance.kind !== "policy-blocked" ||
+        observation.provenance.toolName !== call.toolName ||
+        observation.provenance.toolRevision !== call.toolRevision ||
+        observation.provenance.policyCode !== effect.policyCode
+      ) {
+        throw unverifiedToolEffect(call, "policy-block-provenance-mismatch");
+      }
+      return;
+    case "context-control":
+      if (
+        observation.provenance.kind !== "context-control" ||
+        observation.provenance.toolName !== call.toolName ||
+        observation.provenance.toolRevision !== call.toolRevision ||
+        observation.provenance.environmentIdentity !== "context-engine"
+      ) {
+        throw unverifiedToolEffect(call, "context-control-identity-mismatch");
+      }
+      return;
+    case "unknown":
+      throw unverifiedToolEffect(call, "binding-effect-is-unknown", {
+        unknownReason: effect.reason,
+      });
+    default:
+      throw unverifiedToolEffect(call, "binding-effect-is-missing");
+  }
+}
+
+function assertReplayedBindingIsSafe(
+  view: ContextStoreView,
+  call: ToolCallBlock,
+  observation: ToolObservation,
+  result: ToolResultBlock,
+  effect: Extract<ToolResultBlock["origin"]["effect"], { kind: "replayed" }>,
+): void {
+  if (effect.sourceObservationId !== result.observationId) {
+    throw unverifiedToolEffect(call, "replayed-source-observation-mismatch", {
+      sourceObservationId: effect.sourceObservationId,
+      observationId: result.observationId,
+    });
+  }
+  if (effect.sourceRunId === undefined && effect.sourceCallId === undefined) {
+    return;
+  }
+  if (effect.sourceRunId === undefined || effect.sourceCallId === undefined) {
+    throw unverifiedToolEffect(call, "replayed-source-ids-are-incomplete");
+  }
+  const sourceCall = findToolCallInRun(
+    view,
+    effect.sourceRunId,
+    effect.sourceCallId,
+  );
+  if (sourceCall === undefined) {
+    throw unverifiedToolEffect(
+      call,
+      "replayed-source-call-does-not-belong-to-source-run",
+      {
+        sourceRunId: effect.sourceRunId,
+        sourceCallId: effect.sourceCallId,
+      },
+    );
+  }
+  if (
+    observation.provenance.kind !== "synthetic" &&
+    observation.provenance.kind !== "context-control" &&
+    toolCallRequestFingerprint(sourceCall) !== observation.requestFingerprint
+  ) {
+    throw unverifiedToolEffect(
+      call,
+      "replayed-source-call-fingerprint-mismatch",
+    );
+  }
+}
+
+/** Derives the sole active Scope for a Branch from openings and Closures. */
+export function findActiveExplorationScope(
   view: ContextStoreView,
   branchId: ExecutionBranchId,
 ): ExplorationScope | null {
