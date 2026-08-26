@@ -1,5 +1,14 @@
 import type { ContextBlockId, ToolCallId } from "../model/ids.js";
 import type { ModelCall, ProviderContinuation } from "../model/execution.js";
+import type { ContextMeasurement } from "../capacity/context-sizer.js";
+
+/** JSON-schema-shaped Provider Tool declaration; it never enters Context Blocks. */
+export interface ProviderToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly toolRevision: string;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+}
 
 /** Provider-neutral wire representation retaining exact block provenance. */
 export type ProviderMessage =
@@ -62,4 +71,5 @@ export interface PreparedModelCall {
   readonly input: readonly ProviderMessage[];
   readonly deliveredReminderIds: readonly string[];
   readonly providerContinuation: ProviderContinuation | null;
+  readonly contextMeasurement?: ContextMeasurement;
 }

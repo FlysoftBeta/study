@@ -1,6 +1,10 @@
 import { ContextInvariantError } from "../errors.js";
-import type { ModelProvider } from "./model-provider.js";
-import type { ModelOutput, ProviderMessage } from "./provider-message.js";
+import type { ModelProvider, ModelProviderRequest } from "./model-provider.js";
+import type {
+  ModelOutput,
+  ProviderMessage,
+  ProviderToolDefinition,
+} from "./provider-message.js";
 import type { ProviderContinuation } from "../model/execution.js";
 
 /** Deterministic fake provider that records exact inputs and consumes queued outputs. */
@@ -8,6 +12,7 @@ export class ScriptedModelProvider implements ModelProvider {
   public readonly name: string;
   public readonly calls: Array<{
     readonly messages: readonly ProviderMessage[];
+    readonly tools?: readonly ProviderToolDefinition[];
     readonly continuation: ProviderContinuation | null;
   }> = [];
   private readonly outputs: ModelOutput[];
@@ -23,17 +28,14 @@ export class ScriptedModelProvider implements ModelProvider {
   }
 
   /** Records exact input and consumes the next queued output without network access. */
-  public async complete(input: {
-    readonly messages: readonly ProviderMessage[];
-    readonly continuation: ProviderContinuation | null;
-    readonly signal?: AbortSignal;
-  }): Promise<ModelOutput> {
+  public async complete(input: ModelProviderRequest): Promise<ModelOutput> {
     if (input.signal?.aborted === true) {
       throw input.signal.reason;
     }
     this.calls.push(
       structuredClone({
         messages: input.messages,
+        ...(input.tools === undefined ? {} : { tools: input.tools }),
         continuation: input.continuation,
       }),
     );

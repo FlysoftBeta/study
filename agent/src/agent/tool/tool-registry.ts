@@ -2,6 +2,8 @@ import {
   ToolRegistrationConflictError,
   UnsupportedToolRetryModeError,
 } from "../errors.js";
+import { ReservedToolNameError } from "../../context/errors.js";
+import type { ProviderToolDefinition } from "../../context/provider/provider-message.js";
 import type { ToolDefinition, ToolDescriptor } from "../model/tool.js";
 
 /** Exact, deterministic Tool lookup keyed by both logical name and revision. */
@@ -10,6 +12,9 @@ export class ToolRegistry {
 
   /** Registers one safe-to-retry Tool identity and rejects exact duplicates. */
   public register(tool: ToolDefinition): void {
+    if (tool.name.startsWith("context.")) {
+      throw new ReservedToolNameError(tool.name);
+    }
     if (tool.retryMode !== "read-only" && tool.retryMode !== "idempotent") {
       throw new UnsupportedToolRetryModeError(
         tool.name,
@@ -42,6 +47,23 @@ export class ToolRegistry {
           left.name.localeCompare(right.name) ||
           left.revision.localeCompare(right.revision),
       );
+  }
+
+  /** Produces Provider declarations without exposing executable handlers. */
+  public providerDefinitions(): readonly ProviderToolDefinition[] {
+    return [...this.definitions.values()]
+      .sort(
+        (left, right) =>
+          left.name.localeCompare(right.name) ||
+          left.revision.localeCompare(right.revision),
+      )
+      .map((tool) => ({
+        name: tool.name,
+        description:
+          tool.description ?? `Tool ${tool.name} at revision ${tool.revision}.`,
+        toolRevision: tool.revision,
+        inputSchema: structuredClone(tool.inputSchema ?? { type: "object" }),
+      }));
   }
 }
 

@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ContextInvariantError } from "../errors.js";
-import type { ModelCall, Run } from "../model/execution.js";
+import type { ExecutionBranch, ModelCall, Run } from "../model/execution.js";
 import type { ContextStoreSnapshot } from "./context-store.js";
 import { emptyStoreSnapshot } from "./context-store.js";
 import {
@@ -9,16 +9,61 @@ import {
   validateStoreSnapshot,
 } from "./in-memory-context-store.js";
 
-type LegacyRun = Omit<Run, "cancellationReason">;
-type LegacyModelCall = Omit<ModelCall, "cancellationReason">;
-type LegacyContextStoreSnapshot = Omit<
+type LegacyBranch = Omit<ExecutionBranch, "disposition">;
+type VersionFourContextStoreSnapshot = Omit<
   ContextStoreSnapshot,
+  "schemaVersion"
+> & {
+  readonly schemaVersion: 4;
+};
+type VersionThreeContextStoreSnapshot = Omit<
+  VersionFourContextStoreSnapshot,
+  | "schemaVersion"
+  | "explorationScopes"
+  | "explorationClosures"
+  | "operationRequests"
+  | "contextMaintenanceAttempts"
+  | "contextMaintenanceCompletions"
+> & {
+  readonly schemaVersion: 3;
+};
+type VersionTwoContextStoreSnapshot = Omit<
+  VersionThreeContextStoreSnapshot,
+  "schemaVersion" | "branches" | "prefixCheckpoints" | "prefixSquashes"
+> & {
+  readonly schemaVersion: 2;
+  readonly branches: readonly LegacyBranch[];
+};
+type VersionOneContextStoreSnapshot = Omit<
+  VersionTwoContextStoreSnapshot,
   "schemaVersion" | "runs" | "modelCalls"
 > & {
   readonly schemaVersion: 1;
-  readonly runs: readonly LegacyRun[];
-  readonly modelCalls: readonly LegacyModelCall[];
+  readonly runs: readonly Omit<Run, "cancellationReason">[];
+  readonly modelCalls: readonly Omit<ModelCall, "cancellationReason">[];
 };
+
+type ParsedCollections = {
+  readonly [K in Exclude<keyof ContextStoreSnapshot, "schemaVersion">]: unknown;
+} & {
+  readonly schemaVersion: unknown;
+};
+
+const CORE_ARRAYS: readonly (keyof VersionTwoContextStoreSnapshot)[] = [
+  "conversations",
+  "turns",
+  "blocks",
+  "revisions",
+  "runs",
+  "branches",
+  "modelCalls",
+  "observations",
+  "reminders",
+  "reminderDeliveries",
+  "steers",
+  "safePoints",
+  "selectionEvents",
+];
 
 const LEGACY_CANCELLATION_REASON =
   "Cancellation reason unavailable in schemaVersion 1 snapshot.";
@@ -33,47 +78,95 @@ function parseSnapshot(value: unknown): ContextStoreSnapshot {
       "JSON store does not contain a Context Engine snapshot.",
     );
   }
-  const candidate = value as Partial<
-    Record<keyof ContextStoreSnapshot, unknown>
-  >;
-  if (candidate.schemaVersion !== 1 && candidate.schemaVersion !== 2) {
+  const candidate = value as Partial<ParsedCollections>;
+  if (
+    candidate.schemaVersion !== 1 &&
+    candidate.schemaVersion !== 2 &&
+    candidate.schemaVersion !== 3 &&
+    candidate.schemaVersion !== 4 &&
+    candidate.schemaVersion !== 5
+  ) {
     throw new ContextInvariantError("Unsupported JSON store schema version.", {
       schemaVersion: candidate.schemaVersion,
     });
   }
-  const requiredArrays: readonly (keyof ContextStoreSnapshot)[] = [
-    "conversations",
-    "turns",
-    "blocks",
-    "revisions",
-    "runs",
-    "branches",
-    "modelCalls",
-    "observations",
-    "reminders",
-    "reminderDeliveries",
-    "steers",
-    "safePoints",
-    "selectionEvents",
-  ];
-  if (requiredArrays.some((key) => !Array.isArray(candidate[key]))) {
+  if (CORE_ARRAYS.some((key) => !Array.isArray(candidate[key]))) {
     throw new ContextInvariantError(
       "JSON store snapshot is missing an entity collection.",
     );
   }
-  const snapshot =
-    candidate.schemaVersion === 1
-      ? migrateVersionOne(candidate as unknown as LegacyContextStoreSnapshot)
-      : (candidate as unknown as ContextStoreSnapshot);
+  let snapshot: ContextStoreSnapshot;
+  if (candidate.schemaVersion === 1) {
+    snapshot = migrateVersionOne(
+      candidate as unknown as VersionOneContextStoreSnapshot,
+    );
+  } else if (candidate.schemaVersion === 2) {
+    snapshot = migrateVersionFour(
+      migrateVersionThree(
+        migrateVersionTwo(
+          candidate as unknown as VersionTwoContextStoreSnapshot,
+        ),
+      ),
+    );
+  } else if (candidate.schemaVersion === 3) {
+    if (
+      !Array.isArray(candidate.prefixCheckpoints) ||
+      !Array.isArray(candidate.prefixSquashes) ||
+      !hasExplicitBranchDispositions(candidate.branches)
+    ) {
+      throw new ContextInvariantError(
+        "JSON store schemaVersion 3 is missing Prefix Squash collections or Branch dispositions.",
+      );
+    }
+    snapshot = migrateVersionFour(
+      migrateVersionThree(
+        candidate as unknown as VersionThreeContextStoreSnapshot,
+      ),
+    );
+  } else if (candidate.schemaVersion === 4) {
+    if (
+      !Array.isArray(candidate.prefixCheckpoints) ||
+      !Array.isArray(candidate.prefixSquashes) ||
+      !Array.isArray(candidate.explorationScopes) ||
+      !Array.isArray(candidate.explorationClosures) ||
+      !Array.isArray(candidate.operationRequests) ||
+      !Array.isArray(candidate.contextMaintenanceAttempts) ||
+      !Array.isArray(candidate.contextMaintenanceCompletions) ||
+      !hasExplicitBranchDispositions(candidate.branches)
+    ) {
+      throw new ContextInvariantError(
+        "JSON store schemaVersion 4 is missing Context control collections or Branch dispositions.",
+      );
+    }
+    snapshot = migrateVersionFour(
+      candidate as unknown as VersionFourContextStoreSnapshot,
+    );
+  } else {
+    if (
+      !Array.isArray(candidate.prefixCheckpoints) ||
+      !Array.isArray(candidate.prefixSquashes) ||
+      !Array.isArray(candidate.explorationScopes) ||
+      !Array.isArray(candidate.explorationClosures) ||
+      !Array.isArray(candidate.operationRequests) ||
+      !Array.isArray(candidate.contextMaintenanceAttempts) ||
+      !Array.isArray(candidate.contextMaintenanceCompletions) ||
+      !hasExplicitBranchDispositions(candidate.branches)
+    ) {
+      throw new ContextInvariantError(
+        "JSON store schemaVersion 5 is missing Context control collections or Branch dispositions.",
+      );
+    }
+    snapshot = candidate as unknown as ContextStoreSnapshot;
+  }
   validateStoreSnapshot(snapshot);
   return snapshot;
 }
 
 /** Adds explicit cancellation metadata that schemaVersion 1 could not retain. */
 function migrateVersionOne(
-  snapshot: LegacyContextStoreSnapshot,
+  snapshot: VersionOneContextStoreSnapshot,
 ): ContextStoreSnapshot {
-  return {
+  const versionTwo: VersionTwoContextStoreSnapshot = {
     ...snapshot,
     schemaVersion: 2,
     runs: snapshot.runs.map((run): Run => ({
@@ -87,6 +180,69 @@ function migrateVersionOne(
         call.status === "cancelled" ? LEGACY_CANCELLATION_REASON : null,
     })),
   };
+  return migrateVersionFour(migrateVersionThree(migrateVersionTwo(versionTwo)));
+}
+
+/** Adds Prefix Squash collections and explicit active Branch dispositions. */
+function migrateVersionTwo(
+  snapshot: VersionTwoContextStoreSnapshot,
+): VersionThreeContextStoreSnapshot {
+  return {
+    ...snapshot,
+    schemaVersion: 3,
+    branches: snapshot.branches.map((branch): ExecutionBranch => ({
+      ...branch,
+      disposition: { kind: "active" },
+    })),
+    prefixCheckpoints: [],
+    prefixSquashes: [],
+  };
+}
+
+/** Adds append-only Context control entities without rewriting legacy facts. */
+function migrateVersionThree(
+  snapshot: VersionThreeContextStoreSnapshot,
+): VersionFourContextStoreSnapshot {
+  return {
+    ...snapshot,
+    schemaVersion: 4,
+    explorationScopes: [],
+    explorationClosures: [],
+    operationRequests: [],
+    contextMaintenanceAttempts: [],
+    contextMaintenanceCompletions: [],
+  };
+}
+
+/**
+ * Adopts additive effect provenance and Runtime policy actors. Legacy executed
+ * observations remain unclassified so safety checks can fail closed.
+ */
+function migrateVersionFour(
+  snapshot: VersionFourContextStoreSnapshot,
+): ContextStoreSnapshot {
+  return { ...snapshot, schemaVersion: 5 };
+}
+
+function hasExplicitBranchDispositions(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  return value.every((branch) => {
+    if (typeof branch !== "object" || branch === null) return false;
+    const disposition = (branch as { readonly disposition?: unknown })
+      .disposition;
+    if (typeof disposition !== "object" || disposition === null) return false;
+    const kind = (disposition as { readonly kind?: unknown }).kind;
+    if (kind === "active") return true;
+    if (kind !== "superseded-by-squash") return false;
+    const superseded = disposition as {
+      readonly squashId?: unknown;
+      readonly resultBranchId?: unknown;
+    };
+    return (
+      typeof superseded.squashId === "string" &&
+      typeof superseded.resultBranchId === "string"
+    );
+  });
 }
 
 /** Single-process JSON adapter using temp-file plus atomic rename commits. */

@@ -193,6 +193,188 @@ await engine.selectExecutionBranch({ runId: run.id, branchId: branchB.id });
 // branchA 仍在 getRunGraph(run.id) 中，source Branch 也未被覆盖。
 ```
 
+## Exploration：garbage Tool result 后 squash
+
+下面序列从一个 fresh、`ready-for-model` Branch 开始。Checkpoint 是稳定返回点；探索中的 Tool 结果与模型结论仍完整保留在 source trace，只有 result Branch 的逻辑 Context 回到 Prefix 并追加 retained summary。
+
+```ts
+const checkpoint = await engine.createPrefixCheckpoint({
+  branchId: rootBranch.id,
+});
+const scope = await engine.openExplorationScope({
+  branchId: rootBranch.id,
+  checkpointId: checkpoint.id,
+  goal: "尝试只读搜索，若证据无效则回退",
+  requestId: "manual-open-search-1",
+});
+
+const searchCall = await engine.prepareModelCall(rootBranch.id);
+await engine.commitModelOutput({
+  modelCallId: searchCall.modelCall.id,
+  output: {
+    toolCalls: [
+      {
+        id: "search-1",
+        name: "search",
+        arguments: { query: "candidate" },
+        toolRevision: "1",
+      },
+    ],
+  },
+});
+const garbage = await engine.recordToolObservation({
+  toolName: "search",
+  arguments: { query: "candidate" },
+  toolRevision: "1",
+  content: { hits: [], note: "irrelevant result" },
+  resultKind: "success",
+  provenance: {
+    kind: "executed",
+    toolName: "search",
+    toolRevision: "1",
+    executionId: "search-execution-1",
+  },
+});
+await engine.commitToolObservation({
+  branchId: rootBranch.id,
+  callId: "search-1",
+  observationId: garbage.id,
+});
+const conclusion = await engine.prepareModelCall(rootBranch.id);
+const explored = await engine.commitModelOutput({
+  modelCallId: conclusion.modelCall.id,
+  output: { content: "该搜索路径没有提供有效证据。" },
+});
+
+const closure = await engine.closeExplorationScope({
+  scopeId: scope.id,
+  sourceBranchId: rootBranch.id,
+  disposition: "squash",
+  retainedSummary: "只读搜索没有有效命中；不要重复该查询。",
+  externalEffectsAssertion: "none-or-read-only",
+  requestId: "manual-close-search-1",
+});
+const source = await engine.getBranch(rootBranch.id);
+const resultBranch = await engine.getBranch(closure.resultBranchId);
+console.log(source.disposition); // superseded-by-squash；explored trace 仍可查询
+console.log(resultBranch.contextRevisionId); // Prefix + ExplorationSummary
+
+// 后续执行必须从 result Branch 继续，旧 continuation 不复用。
+const resumed = await engine.prepareModelCall(resultBranch.id);
+console.log(resumed.providerContinuation); // null
+console.log(explored.branch.contextRevisionId); // source head 仍可 inspect/diff
+```
+
+## Exploration：useful trace 后 keep
+
+`keep` 不创建新 Branch，也不改写已有 Revision；Closure 只是把“这段探索正式纳入后续历史”变成持久事实。
+
+```ts
+const keepCheckpoint = await engine.createPrefixCheckpoint({
+  branchId: usefulBranch.id,
+});
+const keepScope = await engine.openExplorationScope({
+  branchId: usefulBranch.id,
+  checkpointId: keepCheckpoint.id,
+  goal: "验证替代解释",
+  requestId: "manual-open-useful-1",
+});
+const usefulCall = await engine.prepareModelCall(usefulBranch.id);
+const usefulOutput = await engine.commitModelOutput({
+  modelCallId: usefulCall.modelCall.id,
+  output: { content: "替代解释被证据支持，应保留。" },
+});
+const kept = await engine.closeExplorationScope({
+  scopeId: keepScope.id,
+  sourceBranchId: usefulBranch.id,
+  disposition: "keep",
+  requestId: "manual-close-useful-1",
+});
+
+console.log(kept.resultBranchId === usefulBranch.id); // true
+console.log(kept.resultRevisionId === usefulOutput.branch.contextRevisionId); // true
+console.log(await engine.getActiveExplorationScope(usefulBranch.id)); // null
+```
+
+手工 API 另外接受 `disposition: "abandon"`。它关闭 Scope 并保留 source trace 供审计，但不会生成 Prefix Squash；上层可自行选择其他 Execution Branch。
+
+## 自动容量维护：plan → summary → compaction → hard gate
+
+```ts
+import {
+  AgentRuntime,
+  ContextEngine,
+  ModelCompactionSummaryGenerator,
+  ToolRegistry,
+  Utf8ContextSizer,
+} from "context-engine";
+
+const maintainedEngine = new ContextEngine({
+  store,
+  provider: mainProvider,
+  contextSizer: new Utf8ContextSizer(),
+});
+const runtime = new AgentRuntime({
+  contextEngine: maintainedEngine,
+  tools: new ToolRegistry(),
+  contextControl: { exploration: "enabled" },
+  contextMaintenance: {
+    policy: {
+      maxInputUnits: 32_000,
+      maintenanceThresholdUnits: 25_000,
+      targetAfterCompactionUnits: 18_000,
+      reservedOutputUnits: 4_000,
+      reservedInterventionUnits: 1_000,
+      minRecentUserMessages: 2,
+      minimumCandidateUnits: 2_000,
+      maxCompactionPassesPerRunBranchInvocation: 2,
+    },
+    summaryGenerator: new ModelCompactionSummaryGenerator({
+      provider: maintenanceProvider,
+      promptRevision: "compaction-v1",
+    }),
+  },
+});
+
+const result = await runtime.runBranch({
+  branchId: maintainedRootBranch.id,
+  budget: {
+    maxModelCalls: 16,
+    maxToolCalls: 32,
+    maxMaintenanceCalls: 2,
+    maxElapsedMs: 10 * 60_000,
+  },
+});
+```
+
+Runtime 先追加 Maintenance Attempt；只有 `planned` 才在 transaction 外调用 summary generator，然后 optimistic commit Compaction 并重新测量。`prepareModelCall` 最后对已投递 Reminder/Steer 的真实 Revision 做 hard gate。没有安全候选、达到 pass/budget、或压缩后仍超过 hard limit 时，`result.status` 是 `context-capacity-blocked`/`budget-exhausted`，主 Provider 不会被调用。
+
+## 只读 inspect、diff 与 Branch explanation
+
+```ts
+import { renderBranchExplanationText } from "context-engine";
+
+const inspection = await engine.inspectContextRevision({
+  revisionId: closure.resultRevisionId,
+  includeContent: true,
+});
+console.log(inspection.lineage); // root → target
+console.log(inspection.blocks); // preview 最多 200 Unicode code points
+
+const diff = await engine.diffContextRevisions({
+  fromRevisionId: explored.branch.contextRevisionId,
+  toRevisionId: closure.resultRevisionId,
+});
+console.log(diff.relationship); // unrelated：两者在 Prefix 后分叉
+console.log(diff.removedMiddleBlockIds, diff.insertedMiddleBlockIds);
+
+const explanation = await engine.explainExecutionBranch(closure.resultBranchId);
+const text = renderBranchExplanationText(explanation);
+console.log(text); // 稳定且不含 Context/Tool payload 正文
+```
+
+这些调用不会投递 Reminder、恢复 ModelCall、创建 Revision 或修复 warning；可以安全地对 reopen 后的 JSON Store 使用。
+
 ## JSON 重启恢复
 
 ```ts
@@ -209,4 +391,4 @@ const reopened = new ContextEngine({
 console.log(await reopened.getRunGraph(run.id));
 ```
 
-每个成功 transaction 都持久化完整 schemaVersion 2 快照。v1 文件会在打开时显式迁移；旧 cancelled 记录因原 schema 没有原因字段，会使用固定的“原因不可用”迁移值。这个 adapter 面向单进程嵌入使用。
+每个成功 transaction 都持久化完整 schemaVersion 5 快照。旧文件会沿显式迁移链补齐 cancellation metadata、Prefix、Exploration/request ledger 和 Maintenance collections；version 4 的 executed Tool provenance 不会被补造 effect classification。迁移不会伪造 Scope Closure、Maintenance Completion 或 recovery decision。这个 adapter 面向单进程嵌入使用。

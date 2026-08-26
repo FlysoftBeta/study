@@ -152,3 +152,147 @@ export class StoreConflictError extends ContextEngineError {
     });
   }
 }
+
+/** Revision parent links are malformed or do not prove the requested ancestry. */
+export class RevisionLineageError extends ContextEngineError {
+  public constructor(
+    reason: "missing-revision" | "cycle" | "not-ancestor",
+    details: Readonly<Record<string, unknown>>,
+  ) {
+    super(
+      "REVISION_LINEAGE_ERROR",
+      `Context Revision lineage validation failed: ${reason}.`,
+      { reason, ...details },
+    );
+  }
+}
+
+/** A suffix contains intervention or authority state that v1 cannot retain safely. */
+export class PrefixSquashRetentionPolicyError extends ContextEngineError {
+  public constructor(input: {
+    readonly offendingRevisionIds: readonly string[];
+    readonly offendingBlockIds: readonly string[];
+    readonly offendingKinds: readonly string[];
+  }) {
+    super(
+      "PREFIX_SQUASH_REQUIRES_RETENTION_POLICY",
+      "Prefix Squash cannot silently discard intervention or high-authority state.",
+      input,
+    );
+  }
+}
+
+/** An owner Branch already has an unclosed first-version Exploration Scope. */
+export class ExplorationScopeAlreadyActiveError extends ContextEngineError {
+  public constructor(branchId: string, scopeId: string) {
+    super(
+      "EXPLORATION_SCOPE_ALREADY_ACTIVE",
+      `Branch '${branchId}' already has an active Exploration Scope.`,
+      { branchId, scopeId },
+    );
+  }
+}
+
+/** No active Exploration Scope can resolve the requested close operation. */
+export class ExplorationScopeNotActiveError extends ContextEngineError {
+  public constructor(branchId: string) {
+    super(
+      "EXPLORATION_SCOPE_NOT_ACTIVE",
+      `Branch '${branchId}' has no active Exploration Scope.`,
+      { branchId },
+    );
+  }
+}
+
+/** An immutable Closure already resolved the Exploration Scope. */
+export class ExplorationScopeClosedError extends ContextEngineError {
+  public constructor(scopeId: string) {
+    super(
+      "EXPLORATION_SCOPE_CLOSED",
+      `Exploration Scope '${scopeId}' is already closed.`,
+      { scopeId },
+    );
+  }
+}
+
+/** Persisted Tool evidence cannot prove that an Exploration suffix was read-only. */
+export class ExplorationSquashEffectsUnverifiedError extends ContextEngineError {
+  public constructor(details: Readonly<Record<string, unknown>>) {
+    super(
+      "EXPLORATION_SQUASH_EFFECTS_UNVERIFIED",
+      "Exploration squash was rejected because its persisted Tool execution evidence does not prove a read-only suffix.",
+      details,
+    );
+  }
+}
+
+/** A model-issued Context control Tool Call did not match its exact schema. */
+export class InvalidContextControlArgumentsError extends ContextEngineError {
+  public constructor(message: string) {
+    super("INVALID_CONTEXT_CONTROL_ARGUMENTS", message);
+  }
+}
+
+/** Business Tools cannot occupy the Runtime-owned Context namespace. */
+export class ReservedToolNameError extends ContextEngineError {
+  public constructor(name: string) {
+    super(
+      "RESERVED_TOOL_NAME",
+      `Tool name '${name}' is reserved for Context control.`,
+      { name },
+    );
+  }
+}
+
+/** Capacity Policy contains an unsafe or contradictory numeric relationship. */
+export class InvalidContextCapacityPolicyError extends ContextEngineError {
+  public constructor(
+    message: string,
+    details: Readonly<Record<string, unknown>> = {},
+  ) {
+    super("INVALID_CONTEXT_CAPACITY_POLICY", message, details);
+  }
+}
+
+/** The exact provider input exceeds the configured hard Context limit. */
+export class ContextCapacityExceededError extends ContextEngineError {
+  public constructor(details: {
+    readonly revisionId: string;
+    readonly measuredUnits: number;
+    readonly maxInputUnits: number;
+    readonly reservedOutputUnits: number;
+    readonly reservedInterventionUnits: number;
+    readonly sizerId: string;
+  }) {
+    super(
+      "CONTEXT_CAPACITY_EXCEEDED",
+      "The exact provider input exceeds the configured Context capacity.",
+      details,
+    );
+  }
+}
+
+/** No legal automatic Compaction range can satisfy maintenance policy. */
+export class ContextMaintenanceBlockedError extends ContextEngineError {
+  public constructor(
+    reason: string,
+    details: Readonly<Record<string, unknown>>,
+  ) {
+    super(
+      "CONTEXT_MAINTENANCE_BLOCKED",
+      `Context maintenance is blocked: ${reason}.`,
+      { reason, ...details },
+    );
+  }
+}
+
+/** A two-stage Maintenance summary targets an outdated Branch Revision. */
+export class ContextMaintenanceStaleError extends ContextEngineError {
+  public constructor(attemptId: string, branchId: string) {
+    super(
+      "CONTEXT_MAINTENANCE_STALE",
+      "Context maintenance source Revision is stale.",
+      { attemptId, branchId },
+    );
+  }
+}

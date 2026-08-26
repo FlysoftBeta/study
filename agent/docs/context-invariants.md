@@ -28,6 +28,7 @@
 4. 普通 Model Call 的输入必须闭合所有 Tool Calls。只有 Runtime 明确处于 `tool-pending` 的 Safe Point 验证允许未闭合协议，且不能直接 prepare 下一次普通 Model Call。
 5. 非 synthetic Observation 必须与 Tool Call fingerprint 完全一致；不兼容导入不得伪装为真实结果。
 6. Observation content 只存一份；ToolResultBlock 保存 observationId 和 binding provenance。
+7. active Exploration Scope 内只允许 `read-only` Tool handler；`idempotent` 不等于只读。策略前置拦截必须用可审计 provenance 表示，不能伪装成 handler failure。
 
 ## Model Call 与 Execution
 
@@ -40,6 +41,7 @@
 7. Provider failure/cancellation 在没有输出提交时不移动 cursor，并把 Branch 恢复到 ready-for-model；重启恢复必须由调用方显式触发。
 8. completed Run 必须选择属于自己的 completed Branch；failed Run 若有 selected Branch，该 Branch 必须 failed。选择 completed/failed Branch 会同步终结 active Run，selected Branch 自身完成/失败也会同步终结 Run。
 9. completed、failed、cancelled Run 不允许换选或继续执行 Branch。Run 与 ModelCall 仅在 cancelled 状态允许非空 `cancellationReason`，原因一旦终结写入便不可修改。
+10. Branch 进入 completed 前必须没有 active Exploration Scope；最终模型输出遗留的 Scope 由 Runtime 以明确 policy actor 自动 keep，不能自动 squash。
 
 ## Safe Point 与 Steer
 
@@ -60,6 +62,47 @@
 7. due 必须在持有最新 snapshot 的写 transaction 内重算。scheduled→active、deliveryCount、Block/Revision/Delivery 与消费 Branch cursor 原子提交；失败后 Reminder 仍 scheduled 且没有可见 Delivery。
 8. 每个 Delivery 的 inserted Revision 必须位于其 Branch 当前 lineage，Reminder `deliveryCount` 必须等于持久化 Delivery 数量。
 
+## Prefix Squash 与 Exploration
+
+1. Prefix Checkpoint 必须属于精确 Run/Branch，指向该 Branch lineage 内协议已闭合的稳定 Revision；Runtime candidate Checkpoint 必须与 started ModelCall 的精确 input Revision 相同。
+2. Prefix Squash 只接受 active source Branch、精确 expected source head 和 Checkpoint→head ancestry。source streaming、tool-pending、tool-running 或带不可丢弃 authority/intervention 的 suffix 必须失败。
+3. Squash 不删除 source trace。它创建 Prefix-derived result Revision 和 result Branch，并把 source disposition 原子改为 `superseded-by-squash`；旧 Branch 即使 state 看似可执行也必须由 disposition 拦截。
+4. Retained exploration summary 永远是低权威 user 历史数据，并保存 Checkpoint、source Branch 与 source head provenance。自动 Exploration squash 不允许空 residue，以免模型回到相同 Prefix 重复探索。
+5. 第一版同一 owner Branch 最多一个未关闭 Exploration Scope。active 状态由 Scope 没有 Closure 推导；`keep`/`abandon` 不创建无意义 Branch，`squash` 必须在同一 transaction 中提交 Closure、Prefix Squash 和 Branch supersession。
+6. Scope 的 Checkpoint 必须属于其精确 owner Branch；Closure source 必须是相同 Branch/Run，source head 必须仍从 Prefix 派生，且 close 时 Tool protocol 已闭合。
+7. 每个公开 open/close/control `requestId` 绑定 operation kind、canonical input fingerprint 和一个持久化结果。同 ID 同输入返回原结果；同 ID 不同输入必须冲突。
+8. Runtime-owned Context control Tool 不进入业务 Tool handler。参数错误转为 error Observation 并闭合协议；领域 CAS/Store 冲突不得伪装为模型参数错误。
+9. Control Tool 必须是一个 Model Output 中唯一的 Tool Call。open/close、Tool Result binding 和 Scope lifecycle 必须原子可见，不能留下半开的协议边界。
+10. Squash control 完成后，Runtime 只有在取得 result Branch driver lease 后才能继续；lease transfer 失败返回明确 handoff conflict，不能同时驱动 source/result。
+11. `externalEffectsAssertion` 只是协议声明。Squash 必须逐个验证 Checkpoint 后 exact Tool name/revision 的持久化 provenance；只有实际执行且 classification 为 read-only，或明确证明 handler 前置拦截的记录可通过。缺失/不匹配/恢复不确定一律 fail closed。
+
+## Context Capacity 与 Maintenance
+
+1. Capacity 单位由注入的 `ContextSizer` 定义。默认 UTF-8 sizer 的结果必须只依赖 provider-neutral wire payload，并对相同输入稳定；不得把 estimator units 描述为精确 token。
+2. Policy 所有字段必须是有限非负整数，`targetAfterCompactionUnits < maintenanceThresholdUnits < maxInputUnits`，输出与 intervention reserve 之和必须小于 hard limit。
+3. Planner 是只读确定性函数。system/developer/current-state/reminder/steer、最近配置数量的 user messages 以及 Tool Call/Result protocol 边界都不可被破坏。
+4. Planner 选择 eligible interval 中 units 最大的区间；相同 units 选择起点更早者。小于 `minimumCandidateUnits` 或没有闭合区间时必须返回 stable blocked reason。
+5. Maintenance Attempt 是 append-only 的第一阶段事实，记录精确 Branch、source Revision、Policy、Measurement 与 Plan。相同 begin request 重试幂等，不同输入不得复用结果。
+6. Summary generator 必须在 Store transaction 外执行。未完成 Attempt 在 reopen 后保持未完成，不自动提交、重试或猜测外部结果。
+7. Generator 输入必须是由正式 Store-aware Renderer 构造的 exact source projection；Tool Result 必须解引用 Observation content，Attempt 只保存结构证据 Block IDs。
+8. Commit 必须重新验证 Branch 仍 active、cursor 等于 source Revision、计划中的有序 source Block IDs 未漂移；stale commit 失败且不能改变 Context。
+9. 成功 commit 在一个 transaction 中写入 summary Block、Compaction Revision、after-compaction interventions、Safe Point、Branch cursor 和 sole Completion。任一验证/持久化失败都不能部分可见。
+10. Generator failure/cancellation 只追加 sole terminal Completion，Branch cursor 与 Context 不变。相同完成重试只有内容完全一致时幂等。
+11. `prepareModelCall` 必须在创建 started ModelCall 前对投递后的真实 Revision执行 hard gate。超过 `maxInputUnits` 时 Provider 不被调用且没有 started audit。
+12. Runtime 的 maintenance pass 与 call budget 属于一次 `runBranch` invocation；达到上限或压缩后仍超限必须停止，不能无限 loop 或把超限输入送给主 Provider。
+13. Compaction/Prefix Squash 后的首次主 ModelCall continuation 必须为 null；summary generator 的 Provider continuation 也不得进入 Agent Branch。
+14. Runtime 在 planned Attempt 后明知不会调用 generator 时必须提交唯一 cancelled Completion，并使用稳定的 budget/pass-limit/pre-generation-abort reason。无 Completion 只表示真实 crash/in-flight uncertainty。
+
+## Diagnostics
+
+1. Diagnostics 只调用 `ContextStore.read`。它不能创建 Revision/SafePoint、投递 Reminder、应用 Steer、恢复 execution、调用 Provider 或修复数据。
+2. Revision lineage 必须严格沿 `parentRevisionId` 验证并以 root→target 返回。missing parent 与 cycle 是稳定的 lineage error，不能从相同 Block snapshot 猜测 ancestry。
+3. Inspection 默认 `includeContent: false`。显式开启时正文 preview 每 Block 最多 200 Unicode code points并标记 truncation；Tool arguments/result 只返回安全结构摘要，不展开 payload value。
+4. Renderer 与 Diagnostics 必须共用一个 exhaustive Block authority 映射；Historical/Exploration Summary 不得提升为 system/developer authority，Reminder 使用自身显式 authority。
+5. Revision diff 只声明 common-prefix/common-suffix 的单 splice explanation。它必须报告 same/forward/reverse/unrelated relationship，只有可证明 ancestry 时才返回 operation lineage。
+6. Branch explanation 中列表按领域 timestamp 后按 ID 稳定排序；warnings 只从现有事实推导，不触发 mutation。
+7. Debug text 必须稳定、无 ANSI、无当前机器路径、不依赖 object key 枚举顺序，并且不渲染完整 Context/Tool 内容。
+
 ## Store
 
 1. 所有实体按种类访问，领域服务不解析巨大 `unknown` JSON。
@@ -70,3 +113,4 @@
 6. 每个会推进 Branch cursor/state 的高层操作按 Branch ID 串行，并用 expected cursor/state 做最终 compare-and-swap。Provider 等待不持有 Branch lock。
 7. Steer/Reminder 的 transaction-scoped Editor mutation 不得调用 `store.transaction()`；外层 Executor transaction 是 intervention 状态与 cursor 的唯一提交边界。
 8. 完整 snapshot validator 独立验证 Run/selected Branch 终态、cancellation metadata，以及 Steer/Reminder delivery lineage，不能依赖 facade 已按正确顺序调用。
+9. schemaVersion 5 snapshot 必须持久化 Prefix、Exploration、request ledger、Maintenance collections、Tool effect provenance 与 Runtime policy actor。version 4 迁移不得为旧 executed Observation 伪造 effect classification；旧 schema migration 只能补入可确定的默认/缺省事实，不能伪造 Closure、Completion 或 recovery 决策。

@@ -3,6 +3,7 @@ import type {
   RunId,
   ToolCallId,
 } from "../../context/model/ids.js";
+import type { ToolEffectClassification } from "../../context/model/tool-observation.js";
 
 /** Persistence-safe Tool failure. Error instances, stacks, and arbitrary fields are excluded. */
 export interface SerializedToolError {
@@ -35,7 +36,9 @@ export type ToolExecutionResult =
 export interface ToolDefinition {
   readonly name: string;
   readonly revision: string;
-  readonly retryMode: "read-only" | "idempotent";
+  readonly retryMode: ToolEffectClassification;
+  readonly description?: string;
+  readonly inputSchema?: Readonly<Record<string, unknown>>;
   execute(input: ToolExecutionInput): Promise<ToolExecutionResult>;
 }
 

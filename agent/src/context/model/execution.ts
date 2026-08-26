@@ -3,6 +3,7 @@ import type {
   ContextRevisionId,
   ExecutionBranchId,
   ModelCallId,
+  PrefixSquashId,
   RunId,
   SafePointId,
   ToolCallId,
@@ -48,17 +49,28 @@ export type RunExecutionState =
   | { readonly kind: "completed" }
   | { readonly kind: "failed"; readonly error: SerializedError };
 
+/** Orthogonal lifecycle of a retained computation path. */
+export type ExecutionBranchDisposition =
+  | { readonly kind: "active" }
+  | {
+      readonly kind: "superseded-by-squash";
+      readonly squashId: PrefixSquashId;
+      readonly resultBranchId: ExecutionBranchId;
+    };
+
 /** A computation path whose context cursor may fork independently of the Turn tree. */
 export interface ExecutionBranch {
   readonly id: ExecutionBranchId;
   readonly runId: RunId;
   readonly contextRevisionId: ContextRevisionId;
   readonly state: RunExecutionState;
+  readonly disposition: ExecutionBranchDisposition;
   readonly parentBranchId: ExecutionBranchId | null;
   readonly forkReason:
     | "run-root"
     | "alternative-tool-observation"
     | "alternative-model-output"
+    | "prefix-squash"
     | "manual";
   readonly createdAt: number;
 }

@@ -4,6 +4,7 @@ import type {
   ExecutionBranchId,
   ModelCallId,
   ObservationId,
+  PrefixCheckpointId,
   ReminderId,
   SafePointId,
   SteerId,
@@ -94,6 +95,18 @@ export interface HistoricalSummaryBlock extends BaseBlock {
   };
 }
 
+/** Low-authority residue explicitly retained from a superseded exploration. */
+export interface ExplorationSummaryBlock extends BaseBlock {
+  readonly kind: "exploration-summary";
+  readonly content: string;
+  readonly origin: {
+    readonly kind: "prefix-squash";
+    readonly checkpointId: PrefixCheckpointId;
+    readonly sourceBranchId: ExecutionBranchId;
+    readonly sourceHeadRevisionId: ContextRevisionId;
+  };
+}
+
 /** Auditable Reminder delivery with explicit logical authority. */
 export interface ReminderBlock extends BaseBlock {
   readonly kind: "reminder";
@@ -132,6 +145,7 @@ export type ContextBlock =
   | ToolCallBlock
   | ToolResultBlock
   | HistoricalSummaryBlock
+  | ExplorationSummaryBlock
   | ReminderBlock
   | SteerBlock
   | CurrentStateBlock;

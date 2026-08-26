@@ -28,6 +28,26 @@ export type SafePointId = string;
 export type ReminderDeliveryId = string;
 /** Opaque selection audit identity. */
 export type AuditEventId = string;
+/** Opaque immutable Prefix Checkpoint identity. */
+export type PrefixCheckpointId = string & {
+  readonly __prefixCheckpointId: unique symbol;
+};
+/** Opaque immutable Prefix Squash audit identity. */
+export type PrefixSquashId = string & {
+  readonly __prefixSquashId: unique symbol;
+};
+/** Opaque immutable Exploration Scope identity. */
+export type ExplorationScopeId = string & {
+  readonly __explorationScopeId: unique symbol;
+};
+/** Opaque immutable Exploration Closure identity. */
+export type ExplorationClosureId = string & {
+  readonly __explorationClosureId: unique symbol;
+};
+/** Opaque Context Maintenance Attempt identity. */
+export type ContextMaintenanceAttemptId = string & {
+  readonly __contextMaintenanceAttemptId: unique symbol;
+};
 
 /** Supplies stable, opaque identifiers without coupling domain code to UUIDs. */
 export interface IdGenerator {

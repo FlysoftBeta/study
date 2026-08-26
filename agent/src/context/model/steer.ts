@@ -25,6 +25,10 @@ export interface SafePoint {
   readonly branchId: ExecutionBranchId;
   readonly contextRevisionId: ContextRevisionId;
   readonly kind:
-    "before-model-call" | "after-model-output" | "after-tool-result" | "paused";
+    | "before-model-call"
+    | "after-model-output"
+    | "after-tool-result"
+    | "after-compaction"
+    | "paused";
   readonly createdAt: number;
 }

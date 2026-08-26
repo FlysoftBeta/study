@@ -12,6 +12,9 @@ import type {
 } from "../model/tool.js";
 import type { ToolRegistry } from "./tool-registry.js";
 
+export const EXPLORATION_TOOL_NOT_READ_ONLY =
+  "EXPLORATION_TOOL_NOT_READ_ONLY" as const;
+
 /** Complete outcome after a Tool Observation has been durably bound to its Call. */
 export type ToolExecutorOutcome =
   | {
@@ -85,6 +88,38 @@ export class ToolExecutor {
       return { kind: "error", callId: call.callId, observationId, error };
     }
 
+    const activeScope = await this.contextEngine.getActiveExplorationScope(
+      branch.id,
+    );
+    if (activeScope !== null && definition.retryMode !== "read-only") {
+      const error: SerializedToolError = {
+        name: "ExplorationToolPolicyError",
+        code: EXPLORATION_TOOL_NOT_READ_ONLY,
+        message: `Tool '${call.toolName}' is not read-only and cannot execute inside an active Exploration Scope. Close or abandon the Scope before invoking it.`,
+      };
+      const observationId = await this.recordAndCommit({
+        branchId: branch.id,
+        call,
+        content: error,
+        resultKind: "error",
+        provenance:
+          input.state === "pending"
+            ? {
+                kind: "policy-blocked",
+                toolName: call.toolName,
+                toolRevision: call.toolRevision,
+                effectClassification: definition.retryMode,
+                policyCode: EXPLORATION_TOOL_NOT_READ_ONLY,
+              }
+            : {
+                kind: "synthetic",
+                reason:
+                  "active Exploration recovered an indeterminate tool-running Call; the handler was not re-entered",
+              },
+      });
+      return { kind: "error", callId: call.callId, observationId, error };
+    }
+
     const idempotencyKey = toolIdempotencyKey(
       branch.runId,
       branch.id,
@@ -107,6 +142,7 @@ export class ToolExecutor {
       toolName: call.toolName,
       toolRevision: call.toolRevision,
       executionId: idempotencyKey,
+      effectClassification: definition.retryMode,
     };
 
     switch (result.kind) {
@@ -186,14 +222,9 @@ export class ToolExecutor {
     readonly call: ToolCallBlock;
     readonly content: unknown;
     readonly resultKind: "success" | "error" | "cancelled";
-    readonly provenance:
-      | {
-          readonly kind: "executed";
-          readonly toolName: string;
-          readonly toolRevision: string;
-          readonly executionId: string;
-        }
-      | { readonly kind: "synthetic"; readonly reason: string };
+    readonly provenance: Parameters<
+      ContextEngine["recordToolObservation"]
+    >[0]["provenance"];
   }): Promise<ObservationId> {
     const observation = await this.contextEngine.recordToolObservation({
       toolName: input.call.toolName,

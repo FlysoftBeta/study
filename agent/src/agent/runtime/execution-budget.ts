@@ -4,17 +4,19 @@ import { InvalidExecutionBudgetError } from "../errors.js";
 export interface ExecutionBudget {
   readonly maxModelCalls: number;
   readonly maxToolCalls: number;
+  readonly maxMaintenanceCalls: number;
   readonly maxElapsedMs: number;
 }
 
 export const DEFAULT_EXECUTION_BUDGET: ExecutionBudget = Object.freeze({
   maxModelCalls: 16,
   maxToolCalls: 32,
+  maxMaintenanceCalls: 4,
   maxElapsedMs: 10 * 60 * 1_000,
 });
 
 export type ExecutionBudgetLimit =
-  "model-calls" | "tool-calls" | "elapsed-time";
+  "model-calls" | "tool-calls" | "maintenance-calls" | "elapsed-time";
 
 /** Resolves and validates invocation-local limits without touching domain state. */
 export function resolveExecutionBudget(
@@ -23,6 +25,7 @@ export function resolveExecutionBudget(
   const budget = { ...DEFAULT_EXECUTION_BUDGET, ...input };
   assertLimit("maxModelCalls", budget.maxModelCalls);
   assertLimit("maxToolCalls", budget.maxToolCalls);
+  assertLimit("maxMaintenanceCalls", budget.maxMaintenanceCalls);
   assertLimit("maxElapsedMs", budget.maxElapsedMs);
   return budget;
 }
@@ -32,8 +35,9 @@ export function checkExecutionBudget(input: {
   readonly budget: ExecutionBudget;
   readonly modelCalls: number;
   readonly toolCalls: number;
+  readonly maintenanceCalls: number;
   readonly elapsedMs: number;
-  readonly nextOperation?: "model-call" | "tool-call";
+  readonly nextOperation?: "model-call" | "tool-call" | "maintenance-call";
 }): ExecutionBudgetLimit | null {
   if (input.elapsedMs >= input.budget.maxElapsedMs) return "elapsed-time";
   if (
@@ -47,6 +51,12 @@ export function checkExecutionBudget(input: {
     input.toolCalls >= input.budget.maxToolCalls
   ) {
     return "tool-calls";
+  }
+  if (
+    input.nextOperation === "maintenance-call" &&
+    input.maintenanceCalls >= input.budget.maxMaintenanceCalls
+  ) {
+    return "maintenance-calls";
   }
   return null;
 }

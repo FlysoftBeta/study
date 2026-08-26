@@ -7,3 +7,7 @@ export * from "./runtime/agent-runtime.js";
 export * from "./runtime/execution-budget.js";
 export * from "./tool/tool-executor.js";
 export * from "./tool/tool-registry.js";
+export * from "./control/exploration-control-definitions.js";
+export * from "./maintenance/compaction-summary-generator.js";
+export * from "./maintenance/scripted-compaction-summary-generator.js";
+export * from "./maintenance/model-compaction-summary-generator.js";

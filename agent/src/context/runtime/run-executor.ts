@@ -1,11 +1,21 @@
 import {
   ContextInvariantError,
+  ContextCapacityExceededError,
   EntityNotFoundError,
   InvalidRunStateTransitionError,
   ProviderOutputValidationError,
   StoreConflictError,
   ToolProtocolError,
 } from "../errors.js";
+import {
+  effectiveContextUnits,
+  type ContextCapacityPolicy,
+  validateContextCapacityPolicy,
+} from "../capacity/context-capacity-policy.js";
+import type {
+  ContextMeasurement,
+  ContextSizer,
+} from "../capacity/context-sizer.js";
 import type { NewContextBlock } from "../model/block.js";
 import type {
   ContextRange,
@@ -35,6 +45,7 @@ import { validateModelOutput } from "../provider/model-output-validator.js";
 import type {
   ModelOutput,
   PreparedModelCall,
+  ProviderToolDefinition,
 } from "../provider/provider-message.js";
 import type { GenericContextRenderer } from "../provider/generic-context-renderer.js";
 import type { ContextEditor } from "../revision/context-editor.js";
@@ -51,6 +62,13 @@ import {
 } from "./reminder-scheduler.js";
 import { transition } from "./run-state-machine.js";
 import { SteerQueue } from "./steer-queue.js";
+import type { PrefixSquashService } from "../squash/prefix-squash-service.js";
+
+/** Optional preparation behavior enabled only by configured Runtime control. */
+export interface PrepareModelCallOptions {
+  readonly createExplorationCheckpoint?: boolean;
+  readonly capacityPolicy?: ContextCapacityPolicy;
+}
 
 /** Result of atomically committing a complete provider output. */
 export interface CommitModelOutputResult {
@@ -83,22 +101,26 @@ export class RunExecutor {
     private readonly provider: ModelProvider,
     private readonly ids: IdGenerator,
     private readonly clock: Clock,
+    private readonly coordinator: BranchOperationCoordinator = new PromiseTailBranchOperationCoordinator(),
+    private readonly prefixSquashes?: PrefixSquashService,
+    private readonly contextSizer?: ContextSizer,
     private readonly reminders = new ReminderScheduler(),
     private readonly steerQueue = new SteerQueue(),
-    private readonly coordinator: BranchOperationCoordinator = new PromiseTailBranchOperationCoordinator(),
   ) {}
 
   /** Prepares and records a call without invoking the provider or committing output. */
   public async prepareModelCall(
     branchId: ExecutionBranchId,
+    options: PrepareModelCallOptions = {},
   ): Promise<PreparedModelCall> {
     return this.coordinator.runExclusive(branchId, () =>
-      this.prepareModelCallUnlocked(branchId),
+      this.prepareModelCallUnlocked(branchId, options),
     );
   }
 
   private async prepareModelCallUnlocked(
     branchId: ExecutionBranchId,
+    options: PrepareModelCallOptions,
   ): Promise<PreparedModelCall> {
     let branch = await this.requireBranch(branchId);
     await this.assertBranchRunActive(branch, "model preparation");
@@ -113,6 +135,43 @@ export class RunExecutor {
     });
 
     const input = await this.renderer.materialize(branch.contextRevisionId);
+    let contextMeasurement: ContextMeasurement | undefined;
+    if (options.capacityPolicy !== undefined) {
+      const policy = validateContextCapacityPolicy(options.capacityPolicy);
+      if (this.contextSizer === undefined) {
+        throw new ContextInvariantError("ContextSizer is not configured.");
+      }
+      const blocks = await this.store.read(async (view) => {
+        const revision = requireEntity(
+          view.getRevision(branch.contextRevisionId),
+          "revision",
+          branch.contextRevisionId,
+        );
+        return revision.blockIds.map((id) =>
+          requireEntity(view.getBlock(id), "block", id),
+        );
+      });
+      contextMeasurement = await this.contextSizer.measure({
+        revisionId: branch.contextRevisionId,
+        messages: input,
+        blocks,
+      });
+      if (
+        effectiveContextUnits(contextMeasurement.totalUnits, policy) >
+        policy.maxInputUnits
+      ) {
+        // The hard gate runs before ModelCall insertion/provider invocation. Safe
+        // Steer/Reminder revisions already committed above remain retryable facts.
+        throw new ContextCapacityExceededError({
+          revisionId: branch.contextRevisionId,
+          measuredUnits: contextMeasurement.totalUnits,
+          maxInputUnits: policy.maxInputUnits,
+          reservedOutputUnits: policy.reservedOutputUnits,
+          reservedInterventionUnits: policy.reservedInterventionUnits,
+          sizerId: contextMeasurement.sizerId,
+        });
+      }
+    }
     const continuation = await this.findContinuation(branch);
     const modelCallId = this.ids.next("modelcall");
     const startedAt = this.clock.now();
@@ -127,6 +186,14 @@ export class RunExecutor {
         tx,
         current.contextRevisionId,
       );
+      if (options.createExplorationCheckpoint === true) {
+        if (this.prefixSquashes === undefined) {
+          throw new ContextInvariantError(
+            "Exploration checkpoint support is not configured.",
+          );
+        }
+        this.prefixSquashes.ensureModelInputCandidateInTransaction(tx, current);
+      }
       const call: ModelCall = {
         id: modelCallId,
         runId: current.runId,
@@ -169,6 +236,7 @@ export class RunExecutor {
       input,
       deliveredReminderIds: result.deliveredReminderIds,
       providerContinuation: continuation,
+      ...(contextMeasurement === undefined ? {} : { contextMeasurement }),
     };
   }
 
@@ -189,6 +257,7 @@ export class RunExecutor {
   public async completePreparedModelCall(
     modelCallId: ModelCallId,
     signal?: AbortSignal,
+    tools?: readonly ProviderToolDefinition[],
   ): Promise<CommitModelOutputResult> {
     const prepared = await this.store.read(async (view) => {
       const call = requireEntity(
@@ -212,6 +281,7 @@ export class RunExecutor {
     try {
       rawOutput = await this.provider.complete({
         messages: input,
+        ...(tools === undefined ? {} : { tools }),
         continuation: prepared.call.providerContinuation,
         ...(signal === undefined ? {} : { signal }),
       });
@@ -262,6 +332,10 @@ export class RunExecutor {
     readonly error: SerializedError;
   }): Promise<ExecutionBranch> {
     const existing = await this.requireModelCall(input.modelCallId);
+    this.assertBranchActive(
+      await this.requireBranch(existing.branchId),
+      "Model Call failure",
+    );
     if (existing.status === "failed") {
       if (canonicalJson(existing.failure) !== canonicalJson(input.error)) {
         throw new StoreConflictError(
@@ -322,6 +396,10 @@ export class RunExecutor {
     readonly reason: string;
   }): Promise<ExecutionBranch> {
     const existing = await this.requireModelCall(input.modelCallId);
+    this.assertBranchActive(
+      await this.requireBranch(existing.branchId),
+      "Model Call cancellation",
+    );
     if (existing.status === "cancelled") {
       if (existing.cancellationReason !== input.reason) {
         throw new StoreConflictError(
@@ -447,6 +525,10 @@ export class RunExecutor {
     const signature = canonicalJson(input.output);
     const existing = await this.requireModelCall(input.modelCallId);
     if (existing.status === "completed") {
+      this.assertBranchActive(
+        await this.requireBranch(existing.branchId),
+        "Model output commit",
+      );
       if (existing.outputSignature !== signature) {
         throw new StoreConflictError(
           "model call",
@@ -813,6 +895,7 @@ export class RunExecutor {
       runId: sourceData.source.runId,
       contextRevisionId: sourceData.source.contextRevisionId,
       state: sourceData.source.state,
+      disposition: { kind: "active" },
       parentBranchId: sourceData.source.id,
       forkReason: "alternative-tool-observation",
       createdAt: this.clock.now(),
@@ -926,6 +1009,7 @@ export class RunExecutor {
     branchId: ExecutionBranchId,
   ): Promise<ExecutionBranch> {
     const existing = await this.requireBranch(branchId);
+    this.assertBranchActive(existing, "Branch completion");
     if (existing.state.kind === "completed") return existing;
     await this.assertBranchRunActive(existing, "Branch completion");
     if (existing.state.kind === "failed") {
@@ -945,6 +1029,20 @@ export class RunExecutor {
       this.assertExpectedBranch(branch, existing, "Branch completion");
       const run = requireEntity(tx.getRun(branch.runId), "run", branch.runId);
       this.assertRunActive(tx, branch, "Branch completion");
+      const activeScope = tx
+        .listExplorationScopesByRun(branch.runId)
+        .find(
+          (scope) =>
+            scope.ownerBranchId === branch.id &&
+            tx.getExplorationClosureByScope(scope.id) === undefined,
+        );
+      if (activeScope !== undefined) {
+        throw new StoreConflictError(
+          "branch",
+          branch.id,
+          `active Exploration Scope '${activeScope.id}' must be closed before completion`,
+        );
+      }
       const completed = { ...branch, state: nextState };
       tx.updateBranch(completed);
       if (run.selectedBranchId === branch.id) {
@@ -973,6 +1071,7 @@ export class RunExecutor {
     readonly error: SerializedError;
   }): Promise<ExecutionBranch> {
     const existing = await this.requireBranch(input.branchId);
+    this.assertBranchActive(existing, "Branch failure");
     if (existing.state.kind === "failed") {
       if (canonicalJson(existing.state.error) === canonicalJson(input.error)) {
         return existing;
@@ -1300,6 +1399,13 @@ export class RunExecutor {
       createdAt: this.clock.now(),
     };
     return this.store.transaction(async (tx) => {
+      const current = requireEntity(
+        tx.getBranch(branch.id),
+        "branch",
+        branch.id,
+      );
+      this.assertExpectedBranch(current, branch, "Safe Point creation");
+      this.assertRunActive(tx, current, "Safe Point creation");
       tx.insertSafePoint(point);
       return point;
     });
@@ -1459,12 +1565,23 @@ export class RunExecutor {
     branch: ExecutionBranch,
     operation: string,
   ): void {
+    this.assertBranchActive(branch, operation);
     const run = requireEntity(view.getRun(branch.runId), "run", branch.runId);
     if (run.status !== "running" && run.status !== "paused") {
       throw new StoreConflictError(
         "run",
         run.id,
         `${operation} is unavailable while status is ${run.status}`,
+      );
+    }
+  }
+
+  private assertBranchActive(branch: ExecutionBranch, operation: string): void {
+    if (branch.disposition.kind === "superseded-by-squash") {
+      throw new StoreConflictError(
+        "branch",
+        branch.id,
+        `${operation} is unavailable because squash '${branch.disposition.squashId}' superseded it`,
       );
     }
   }
@@ -1520,7 +1637,8 @@ export class RunExecutor {
   ): void {
     if (
       current.contextRevisionId !== expected.contextRevisionId ||
-      canonicalJson(current.state) !== canonicalJson(expected.state)
+      canonicalJson(current.state) !== canonicalJson(expected.state) ||
+      canonicalJson(current.disposition) !== canonicalJson(expected.disposition)
     ) {
       throw new StoreConflictError(
         "branch",

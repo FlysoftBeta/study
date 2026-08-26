@@ -1,7 +1,9 @@
 import type {
   ContextBlockId,
   ContextRevisionId,
+  ExecutionBranchId,
   ObservationId,
+  PrefixCheckpointId,
   ToolCallId,
 } from "./ids.js";
 
@@ -24,6 +26,16 @@ export interface ContextRange {
   readonly fromBlockId: ContextBlockId;
   readonly throughBlockId: ContextBlockId;
 }
+
+/** A new logical path derived from a checkpoint Prefix, never from the source head. */
+export type PrefixSquashOperation = {
+  readonly kind: "prefix-squash";
+  readonly checkpointId: PrefixCheckpointId;
+  readonly sourceBranchId: ExecutionBranchId;
+  readonly sourceHeadRevisionId: ContextRevisionId;
+  readonly mode: "discard" | "summary";
+  readonly summaryBlockId: ContextBlockId | null;
+};
 
 /** Auditable operation that produced an immutable context revision. */
 export type ContextOperation =
@@ -58,7 +70,8 @@ export type ContextOperation =
       readonly callId: ToolCallId;
       readonly observationId: ObservationId;
       readonly toolResultBlockId: ContextBlockId;
-    };
+    }
+  | PrefixSquashOperation;
 
 /** A complete, immutable snapshot of the exact logical model input sequence. */
 export interface ContextRevision {

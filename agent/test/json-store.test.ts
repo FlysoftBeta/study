@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 describe("JsonContextStore", () => {
-  it("explicitly migrates schemaVersion 1 snapshots to version 2", async () => {
+  it("explicitly migrates schemaVersion 1 snapshots to version 5", async () => {
     const directory = await mkdtemp(join(tmpdir(), "context-migration-"));
     temporaryDirectories.push(directory);
     const file = join(directory, "context.json");
@@ -82,7 +82,125 @@ describe("JsonContextStore", () => {
     const saved = JSON.parse(await readFile(file, "utf8")) as {
       readonly schemaVersion?: unknown;
     };
-    expect(saved.schemaVersion).toBe(2);
+    expect(saved.schemaVersion).toBe(5);
+  });
+
+  it("explicitly migrates schemaVersion 2 Branches and empty Prefix Squash collections", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "context-migration-v2-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const sourceStore = new InMemoryContextStore();
+    const sourceEngine = new ContextEngine({
+      store: sourceStore,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const root = await startedRoot(sourceEngine);
+    const current = await sourceStore.exportSnapshot();
+    const { prefixCheckpoints, prefixSquashes, ...withoutPrefixSquash } =
+      current;
+    void prefixCheckpoints;
+    void prefixSquashes;
+    const legacyBranches = current.branches.map((branch) => {
+      const { disposition, ...legacy } = branch;
+      void disposition;
+      return legacy;
+    });
+    await writeFile(
+      file,
+      JSON.stringify({
+        ...withoutPrefixSquash,
+        schemaVersion: 2,
+        branches: legacyBranches,
+      }),
+      "utf8",
+    );
+
+    const migrated = await JsonContextStore.open(file);
+    expect(await migrated.exportSnapshot()).toMatchObject({
+      schemaVersion: 5,
+      prefixCheckpoints: [],
+      prefixSquashes: [],
+      explorationScopes: [],
+      explorationClosures: [],
+      operationRequests: [],
+      contextMaintenanceAttempts: [],
+      contextMaintenanceCompletions: [],
+      branches: [
+        expect.objectContaining({
+          id: root.branchId,
+          disposition: { kind: "active" },
+        }),
+      ],
+    });
+  });
+
+  it("migrates schemaVersion 4 without inventing legacy Tool effect proof", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "context-migration-v4-"));
+    temporaryDirectories.push(directory);
+    const file = join(directory, "context.json");
+    const sourceStore = new InMemoryContextStore();
+    const sourceEngine = new ContextEngine({
+      store: sourceStore,
+      idGenerator: new MonotonicIdGenerator(),
+      clock: new TestClock(),
+    });
+    const root = await startedRoot(sourceEngine);
+    const prepared = await sourceEngine.prepareModelCall(root.branchId);
+    await sourceEngine.commitModelOutput({
+      modelCallId: prepared.modelCall.id,
+      output: {
+        toolCalls: [
+          {
+            id: "legacy-effect-call",
+            name: "legacy-tool",
+            arguments: {},
+            toolRevision: "1",
+          },
+        ],
+      },
+    });
+    const observation = await sourceEngine.recordToolObservation({
+      toolName: "legacy-tool",
+      arguments: {},
+      toolRevision: "1",
+      content: "legacy result",
+      resultKind: "success",
+      provenance: {
+        kind: "executed",
+        toolName: "legacy-tool",
+        toolRevision: "1",
+        executionId: "legacy-execution",
+      },
+    });
+    await sourceEngine.commitToolObservation({
+      branchId: root.branchId,
+      callId: "legacy-effect-call",
+      observationId: observation.id,
+    });
+    await writeFile(
+      file,
+      JSON.stringify({
+        ...(await sourceStore.exportSnapshot()),
+        schemaVersion: 4,
+      }),
+      "utf8",
+    );
+
+    const migrated = await JsonContextStore.open(file);
+    const snapshot = await migrated.exportSnapshot();
+    expect(snapshot.schemaVersion).toBe(5);
+    expect(snapshot.observations[0]?.provenance).toEqual({
+      kind: "executed",
+      toolName: "legacy-tool",
+      toolRevision: "1",
+      executionId: "legacy-execution",
+    });
+    await migrated.transaction(async () => undefined);
+    expect(
+      (JSON.parse(await readFile(file, "utf8")) as { schemaVersion: number })
+        .schemaVersion,
+    ).toBe(5);
   });
 
   it("keeps the last complete snapshot when a later atomic write fails", async () => {

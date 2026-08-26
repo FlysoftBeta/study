@@ -55,7 +55,12 @@ export class ObservationService {
     const observation = view.getObservation(observationId);
     if (observation === undefined)
       throw new EntityNotFoundError("observation", observationId);
-    if (observation.provenance.kind === "synthetic") return;
+    if (
+      observation.provenance.kind === "synthetic" ||
+      observation.provenance.kind === "context-control"
+    ) {
+      return;
+    }
     const expected = requestFingerprint({
       toolName: call.toolName,
       arguments: call.arguments,

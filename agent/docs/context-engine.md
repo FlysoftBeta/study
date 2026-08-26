@@ -48,6 +48,28 @@ Compaction 是受限 replace。它创建 `HistoricalSummaryBlock`，精确保存
 
 `branchWithToolObservation` 先验证兼容性，再从 source Branch 当前的 Tool Call Context 创建 child Execution Branch和 child Revision。source cursor 不变。多个 child 共享相同的逻辑前缀，各自只含一个对应 Tool Result，最后由 `selectExecutionBranch` 显式选择；未选分支不会删除。
 
+Prefix Checkpoint 捕获 active Branch 上一个协议已闭合的稳定 Revision。`squashToPrefix` 不会删掉探索 trace：它从 Checkpoint Revision 创建新的 result Revision 和 result Branch，并把 source Branch 显式标记为 `superseded-by-squash`。可选的 `ExplorationSummaryBlock` 是低权威 user 历史数据；source Revision、Blocks、Branch 和 `PrefixSquashRecord` 都继续可审计。
+
+Exploration Scope 在 Prefix Checkpoint 上增加明确的 open/close 生命周期。一个 Branch 第一版最多有一个 active Scope；active 状态由存在 `ExplorationScope` 且不存在对应 `ExplorationClosure` 推导，不依赖可丢失的布尔字段。`keep` 保留当前 trace 并继续原 Branch，`squash` 原子组合 Prefix Squash 并返回新 Branch，`abandon` 关闭 Scope 但保留 source trace。每个调用方 `requestId` 都绑定精确输入 fingerprint 和结果实体，同请求重试幂等、同 ID 不同输入冲突。
+
+Agent Runtime 可选择向 Provider 暴露 `context.exploration.open@1` 与 `context.exploration.close@1`。控制调用不经过业务 `ToolRegistry`：参数精确验证、Tool Result 协议闭合、Scope/Closure 以及可能的 Branch supersession 在同一 transaction 中提交。一个 control Tool 必须独占模型返回的 Tool Call batch；非法或 mixed batch 会生成结构化 error Observation，而不会留下半开的 Scope。squash 后 Runtime 把进程内 driver lease 转移给 result Branch，旧 Branch disposition 仍是跨 Runtime 的最终执行门禁。
+
+## 容量与自动维护
+
+`ContextSizer` 是可替换的估算端口。默认 `Utf8ContextSizer` 对每条渲染消息计算 `12 + ceil(wire UTF-8 bytes / 3)` units，并保留按 Block 归因；units 是稳定容量估算，不宣称等于 Provider token。`ContextCapacityPolicy` 明确 hard limit、维护阈值、压缩目标、输出/干预预留、最近 user window、最小候选和每次 Runtime invocation 的 pass 上限。
+
+Planner 是纯函数。它保护 system/developer/current-state/reminder/steer Block、最近 N 条 user messages 和未闭合或成对的 Tool protocol，只在连续可压缩区间中选择估算 units 最大的候选，相同时选择更早区间。没有安全候选会返回有稳定 reason 的 blocked 决策，不会勉强切断协议或提升 summary 权威。
+
+自动维护是两段式协议。`beginContextMaintenance` 在 transaction 中对精确 source Revision 测量、规划并追加 immutable Attempt；summary generator 在 transaction 外运行；`commitContextMaintenance` 再校验 Branch cursor、source Revision 和有序 source Block IDs，原子提交 Historical Summary、Compaction、after-compaction Reminder、Safe Point、Branch cursor 与 Completion。generator 失败或取消只追加 failed/cancelled Completion，Context 不变。进程在两阶段之间退出时，未完成 Attempt 保持显式；重开不会猜测外部生成是否成功。
+
+配置 maintenance 后，Runtime 在主 Provider 前循环测量/压缩，并在 `prepareModelCall` 再执行 hard gate，从而把同一时刻到达的 Reminder/Steer 也计入真实输入。达到 pass/call budget、没有候选、summary 过长或压缩后仍超限时返回 `context-capacity-blocked` 或 `budget-exhausted`，不会创建 started 主 ModelCall。Compaction 和 Prefix Squash 改变逻辑 ancestry，因此后继主调用不复用旧 continuation；专用 summary Provider 也始终接收 `continuation: null`。
+
+## 只读 Diagnostics
+
+Diagnostics 通过 Facade 提供，不要求上层直接读取 Store：`inspectContextRevision` 返回 root→target lineage、Block metadata、共享 authority 映射和 Tool protocol 状态；内容默认关闭，显式开启时每个 Block 最多返回 200 个 Unicode code points，Tool payload 只返回排序后的结构摘要。`diffContextRevisions` 用 Block ID 序列解释一个 common-prefix/common-suffix splice，并明确报告 ancestry relationship 与可证明的 operation lineage；它不是任意序列的最小编辑脚本。
+
+`explainExecutionBranch` 汇总 execution parent chain、Context lineage、Model Calls、Safe Points、Steers、Reminders、Prefix/Exploration/Maintenance audit 和 selection 状态，并纯规则推导 warnings。`renderBranchExplanationText` 把 explanation 渲染为稳定、无 ANSI、无机器路径且不含 Context 正文的多行文本。所有 Diagnostics 只使用 `store.read`：不创建 Revision、不投递 Reminder、不恢复 Runtime、不调用 Provider，也不修复发现的不一致。
+
 ## Reminder 与 Steer
 
 当前完整支持 `before-next-model-call`、`after-tool-result`、`after-compaction` trigger 与 `one-model-call`、`sticky` lifetime；`every-model-calls`、`until-acknowledged` 和 `run-branch` 会返回明确的 `UNSUPPORTED_OPERATION`。
@@ -73,6 +95,9 @@ Steer 可以随时入队，但 streaming 或 tool-running 期间不改 Context�
 - `src/context/runtime`：状态机、Safe Point、Reminder/Steer 调度和 Run 推进。
 - `src/context/tool`：canonical fingerprint 与 Observation 服务。
 - `src/context/provider`：provider-neutral 消息、Renderer、端口和 scripted fake。
+- `src/context/exploration`：Scope lifecycle、control 参数与原子执行。
+- `src/context/capacity`：稳定 sizing、Policy、Tool boundary、Planner 与两阶段 Maintenance。
+- `src/context/diagnostics`：Revision inspection、sequence diff、Branch explanation 与稳定文本渲染。
 - `src/context/store`：事务 port、copy-on-commit 内存实现、原子 JSON adapter。
 - `src/context/facade`：调用方主要使用的 `ContextEngine` 编排门面。
 
@@ -80,7 +105,7 @@ Steer 可以随时入队，但 streaming 或 tool-running 期间不改 Context�
 
 ## 持久化和并发边界
 
-`InMemoryContextStore` 串行 transaction，每次在隔离副本上运行，引用完整性校验和 adapter 持久化成功后才交换当前快照。`JsonContextStore` 在这个机制上先写同目录临时文件，再原子 rename；文件带 `schemaVersion: 2`，打开时验证 collection 形状与跨实体引用。v1 snapshot 会显式补齐 cancellation reason：旧 cancelled 实体使用固定的“原因不可用”值，其他实体为 `null`。它只保证单进程串行语义，不提供分布式锁或多进程冲突协调。
+`InMemoryContextStore` 串行 transaction，每次在隔离副本上运行，引用完整性校验和 adapter 持久化成功后才交换当前快照。`JsonContextStore` 在这个机制上先写同目录临时文件，再原子 rename；当前文件使用 `schemaVersion: 5`，打开时验证 collection 形状与跨实体引用。迁移链保留旧 cancellation metadata、Prefix Squash，并为旧 snapshot 补齐 Exploration、request ledger 和 Maintenance collections；version 4→5 采用 additive provenance/actor 结构，但不会为旧 executed Observation 伪造 effect classification。缺失证据在 Exploration squash 时 fail closed。它只保证单进程串行语义，不提供分布式锁或多进程冲突协调。
 
 单个高层 Branch 操作可能跨越多个 transaction，因此 Runtime 另有单进程、按 Branch ID 的 Promise-tail coordinator。prepare 阶段和最终 commit/fail 分别持锁，Provider 网络等待不持锁，所以 streaming 期间仍可立即 queue Steer。最终 cursor/state 更新同时比较 expected Context Revision 和 expected state；冲突可以留下不可达的 immutable Revision，但不能覆盖另一操作已提交的 Branch 推进。
 

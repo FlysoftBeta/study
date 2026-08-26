@@ -24,6 +24,7 @@ import type {
   IdGenerator,
   ModelCallId,
   ObservationId,
+  PrefixCheckpointId,
   ToolCallId,
 } from "../model/ids.js";
 import type { Reminder, ReminderDelivery } from "../model/reminder.js";
@@ -325,64 +326,148 @@ export class ContextEditor {
       readonly generatorModelCallId?: ModelCallId;
     };
   }): Promise<ContextRevision> {
-    return this.transform(input.baseRevisionId, (tx, base) => {
-      const resolved = this.anchors.resolveRange(base.blockIds, input.range);
-      const removed = resolved.blockIds.map(
-        (id) => tx.getBlock(id) as ContextBlock,
-      );
-      const compactableKinds = new Set<ContextBlock["kind"]>([
-        "user-message",
-        "assistant-message",
-        "tool-call",
-        "tool-result",
-        "historical-summary",
-      ]);
-      if (removed.some((block) => !compactableKinds.has(block.kind))) {
-        throw new ContextInvariantError(
-          "Compaction can cover only low-authority historical Blocks.",
-          {
-            range: input.range,
-            kinds: removed.map((block) => block.kind),
-          },
-        );
-      }
-      const removedIds = resolved.blockIds;
-      const candidateBlocks = this.blocks(tx, base).filter(
-        (block) => !removedIds.includes(block.id),
-      );
-      assertCompactionPreservesToolTransactions(
-        this.blocks(tx, base),
-        removedIds,
-        candidateBlocks,
-      );
-      const [summary] = this.createBlocks(tx, [
-        {
-          kind: "historical-summary",
-          content: input.summary.content,
-          coveredBlockIds: resolved.blockIds,
-          origin: {
-            kind: "compaction",
-            sourceRevisionId: base.id,
-            generatorModelCallId: input.summary.generatorModelCallId ?? null,
-          },
-        },
-      ]);
-      if (summary === undefined)
-        throw new ContextInvariantError("Summary creation failed.");
-      return {
-        blockIds: [
-          ...base.blockIds.slice(0, resolved.from),
-          summary.id,
-          ...base.blockIds.slice(resolved.through + 1),
-        ],
-        operation: {
-          kind: "compaction",
-          range: input.range,
-          removedBlockIds: resolved.blockIds,
-          summaryBlockId: summary.id,
-        },
+    return this.store.transaction(async (tx) =>
+      this.compactInTransaction(tx, input),
+    );
+  }
+
+  /** Creates one validated Compaction Revision in the caller's transaction. */
+  public compactInTransaction(
+    tx: ContextStoreTx,
+    input: {
+      readonly baseRevisionId: ContextRevisionId;
+      readonly range: ContextRange;
+      readonly summary: {
+        readonly content: string;
+        readonly generatorModelCallId?: ModelCallId;
       };
-    });
+    },
+  ): ContextRevision {
+    const base = tx.getRevision(input.baseRevisionId);
+    if (base === undefined)
+      throw new ContextNotFoundError(input.baseRevisionId);
+    const resolved = this.anchors.resolveRange(base.blockIds, input.range);
+    const removed = resolved.blockIds.map(
+      (id) => tx.getBlock(id) as ContextBlock,
+    );
+    const compactableKinds = new Set<ContextBlock["kind"]>([
+      "user-message",
+      "assistant-message",
+      "tool-call",
+      "tool-result",
+      "historical-summary",
+      "exploration-summary",
+    ]);
+    if (removed.some((block) => !compactableKinds.has(block.kind))) {
+      throw new ContextInvariantError(
+        "Compaction can cover only low-authority historical Blocks.",
+        { range: input.range, kinds: removed.map((block) => block.kind) },
+      );
+    }
+    const removedIds = resolved.blockIds;
+    const candidateBlocks = this.blocks(tx, base).filter(
+      (block) => !removedIds.includes(block.id),
+    );
+    assertCompactionPreservesToolTransactions(
+      this.blocks(tx, base),
+      removedIds,
+      candidateBlocks,
+    );
+    const [summary] = this.createBlocks(tx, [
+      {
+        kind: "historical-summary",
+        content: input.summary.content,
+        coveredBlockIds: resolved.blockIds,
+        origin: {
+          kind: "compaction",
+          sourceRevisionId: base.id,
+          generatorModelCallId: input.summary.generatorModelCallId ?? null,
+        },
+      },
+    ]);
+    if (summary === undefined) {
+      throw new ContextInvariantError("Summary creation failed.");
+    }
+    const revision = this.newRevision(
+      base.id,
+      [
+        ...base.blockIds.slice(0, resolved.from),
+        summary.id,
+        ...base.blockIds.slice(resolved.through + 1),
+      ],
+      {
+        kind: "compaction",
+        range: input.range,
+        removedBlockIds: resolved.blockIds,
+        summaryBlockId: summary.id,
+      },
+    );
+    this.validator.validateTransition(tx, base, revision);
+    tx.insertRevision(revision);
+    return revision;
+  }
+
+  /**
+   * Creates the Prefix-derived result Revision inside the caller's transaction.
+   * The caller owns result Branch creation and source supersession so those
+   * audit facts cannot become visible independently of this immutable Revision.
+   */
+  public createPrefixSquashInTransaction(
+    tx: ContextStoreTx,
+    input: {
+      readonly prefixRevisionId: ContextRevisionId;
+      readonly checkpointId: PrefixCheckpointId;
+      readonly sourceBranchId: ExecutionBranchId;
+      readonly sourceHeadRevisionId: ContextRevisionId;
+      readonly mode:
+        | { readonly kind: "discard" }
+        | { readonly kind: "summary"; readonly content: string };
+    },
+  ): {
+    readonly revision: ContextRevision;
+    readonly summaryBlock: ContextBlock | null;
+  } {
+    const prefix = tx.getRevision(input.prefixRevisionId);
+    if (prefix === undefined) {
+      throw new ContextNotFoundError(input.prefixRevisionId);
+    }
+    const summaryBlock =
+      input.mode.kind === "discard"
+        ? null
+        : (this.createBlocks(tx, [
+            {
+              kind: "exploration-summary",
+              content: input.mode.content,
+              origin: {
+                kind: "prefix-squash",
+                checkpointId: input.checkpointId,
+                sourceBranchId: input.sourceBranchId,
+                sourceHeadRevisionId: input.sourceHeadRevisionId,
+              },
+            },
+          ])[0] ?? null);
+    if (input.mode.kind === "summary" && summaryBlock === null) {
+      throw new ContextInvariantError(
+        "Exploration Summary Block creation failed.",
+      );
+    }
+    const revision = this.newRevision(
+      prefix.id,
+      summaryBlock === null
+        ? prefix.blockIds
+        : [...prefix.blockIds, summaryBlock.id],
+      {
+        kind: "prefix-squash",
+        checkpointId: input.checkpointId,
+        sourceBranchId: input.sourceBranchId,
+        sourceHeadRevisionId: input.sourceHeadRevisionId,
+        mode: input.mode.kind,
+        summaryBlockId: summaryBlock?.id ?? null,
+      },
+    );
+    this.validator.validateTransition(tx, prefix, revision);
+    tx.insertRevision(revision);
+    return { revision, summaryBlock };
   }
 
   /** Expires only injected Reminder Blocks while preserving the consumed input Revision. */
@@ -429,64 +514,80 @@ export class ContextEditor {
     readonly callId: ToolCallId;
     readonly observationId: ObservationId;
   }): Promise<ContextRevision> {
-    return this.transform(input.baseRevisionId, (tx, base) => {
-      const call = this.blocks(tx, base).find(
-        (block): block is ToolCallBlock =>
-          block.kind === "tool-call" && block.callId === input.callId,
+    return this.store.transaction(async (tx) =>
+      this.bindToolObservationInTransaction(tx, input),
+    );
+  }
+
+  /** Binds a Tool Observation without opening a nested store transaction. */
+  public bindToolObservationInTransaction(
+    tx: ContextStoreTx,
+    input: {
+      readonly baseRevisionId: ContextRevisionId;
+      readonly branchId: ExecutionBranchId;
+      readonly callId: ToolCallId;
+      readonly observationId: ObservationId;
+    },
+  ): ContextRevision {
+    const base = tx.getRevision(input.baseRevisionId);
+    if (base === undefined)
+      throw new ContextNotFoundError(input.baseRevisionId);
+    const call = this.blocks(tx, base).find(
+      (block): block is ToolCallBlock =>
+        block.kind === "tool-call" && block.callId === input.callId,
+    );
+    if (call === undefined) {
+      throw new ToolProtocolError(
+        "Cannot bind an Observation to an unknown Tool Call.",
+        { callId: input.callId },
       );
-      if (call === undefined) {
-        throw new ToolProtocolError(
-          "Cannot bind an Observation to an unknown Tool Call.",
-          {
-            callId: input.callId,
-          },
-        );
-      }
-      const observation = tx.getObservation(input.observationId);
-      if (observation === undefined) {
-        throw new ToolProtocolError("Cannot bind an unknown Observation.", {
-          observationId: input.observationId,
-        });
-      }
-      const expected = requestFingerprint({
-        toolName: call.toolName,
-        arguments: call.arguments,
-        toolRevision: call.toolRevision,
-        ...(call.environmentIdentity === undefined
-          ? {}
-          : { environmentIdentity: call.environmentIdentity }),
+    }
+    const observation = tx.getObservation(input.observationId);
+    if (observation === undefined) {
+      throw new ToolProtocolError("Cannot bind an unknown Observation.", {
+        observationId: input.observationId,
       });
-      if (
-        observation.provenance.kind !== "synthetic" &&
-        observation.requestFingerprint !== expected
-      ) {
-        throw new ObservationMismatchError(
-          input.callId,
-          expected,
-          observation.requestFingerprint,
-        );
-      }
-      const [result] = this.createBlocks(tx, [
-        {
-          kind: "tool-result",
-          callId: input.callId,
-          observationId: input.observationId,
-          resultKind: observation.resultKind,
-          origin: { kind: "tool-binding", branchId: input.branchId },
-        },
-      ]);
-      if (result === undefined)
-        throw new ContextInvariantError("Tool Result creation failed.");
-      return {
-        blockIds: [...base.blockIds, result.id],
-        operation: {
-          kind: "bind-tool-observation",
-          callId: input.callId,
-          observationId: input.observationId,
-          toolResultBlockId: result.id,
-        },
-      };
+    }
+    const expected = requestFingerprint({
+      toolName: call.toolName,
+      arguments: call.arguments,
+      toolRevision: call.toolRevision,
+      ...(call.environmentIdentity === undefined
+        ? {}
+        : { environmentIdentity: call.environmentIdentity }),
     });
+    if (
+      observation.provenance.kind !== "synthetic" &&
+      observation.provenance.kind !== "context-control" &&
+      observation.requestFingerprint !== expected
+    ) {
+      throw new ObservationMismatchError(
+        input.callId,
+        expected,
+        observation.requestFingerprint,
+      );
+    }
+    const [result] = this.createBlocks(tx, [
+      {
+        kind: "tool-result",
+        callId: input.callId,
+        observationId: input.observationId,
+        resultKind: observation.resultKind,
+        origin: { kind: "tool-binding", branchId: input.branchId },
+      },
+    ]);
+    if (result === undefined) {
+      throw new ContextInvariantError("Tool Result creation failed.");
+    }
+    const revision = this.newRevision(base.id, [...base.blockIds, result.id], {
+      kind: "bind-tool-observation",
+      callId: input.callId,
+      observationId: input.observationId,
+      toolResultBlockId: result.id,
+    });
+    this.validator.validateTransition(tx, base, revision);
+    tx.insertRevision(revision);
+    return revision;
   }
 
   /**
@@ -612,6 +713,7 @@ export class ContextEditor {
     const reserved = blocks.find(
       (block) =>
         block.kind === "historical-summary" ||
+        block.kind === "exploration-summary" ||
         block.kind === "reminder" ||
         block.kind === "steer" ||
         block.kind === "tool-result",

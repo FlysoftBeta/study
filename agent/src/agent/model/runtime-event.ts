@@ -3,9 +3,12 @@ import type {
   ExecutionBranchId,
   ModelCallId,
   ObservationId,
+  ExplorationClosureId,
+  ExplorationScopeId,
   RunId,
   ToolCallId,
 } from "../../context/model/ids.js";
+import type { ContextMeasurement } from "../../context/capacity/context-sizer.js";
 import type {
   AgentRunResult,
   SerializedRuntimeError,
@@ -50,7 +53,57 @@ export type AgentRuntimeEvent =
     })
   | (RuntimeEventBase & {
       readonly kind: "budget-exhausted";
-      readonly limit: "model-calls" | "tool-calls" | "elapsed-time";
+      readonly limit:
+        "model-calls" | "tool-calls" | "maintenance-calls" | "elapsed-time";
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "context-measured";
+      readonly revisionId: ContextRevisionId;
+      readonly measurement: ContextMeasurement;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "context-maintenance-planned";
+      readonly attemptId: string;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "context-maintenance-completed";
+      readonly attemptId: string;
+      readonly resultRevisionId: ContextRevisionId;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "context-maintenance-failed";
+      readonly attemptId: string;
+      readonly error: SerializedRuntimeError;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "context-capacity-blocked";
+      readonly reason: string;
+      readonly measuredUnits: number;
+      readonly maxInputUnits: number;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "exploration-opened";
+      readonly scopeId: ExplorationScopeId;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "exploration-kept";
+      readonly closureId: ExplorationClosureId;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "exploration-squashed";
+      readonly closureId: ExplorationClosureId;
+      readonly resultBranchId: ExecutionBranchId;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "runtime-branch-switched";
+      readonly sourceBranchId: ExecutionBranchId;
+      readonly resultBranchId: ExecutionBranchId;
+    })
+  | (RuntimeEventBase & {
+      readonly kind: "context-control-rejected";
+      readonly callId: ToolCallId;
+      readonly observationId: ObservationId;
+      readonly errorCode: string;
     })
   | (RuntimeEventBase & {
       readonly kind: "branch-completed";

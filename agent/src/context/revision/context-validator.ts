@@ -8,6 +8,8 @@ import type { ContextRevision } from "../model/context-revision.js";
 import type { ExecutionBranch } from "../model/execution.js";
 import type { ToolCallId } from "../model/ids.js";
 import type { ContextStoreView } from "../store/context-store.js";
+import { revisionAncestry } from "./revision-lineage.js";
+import { analyzeToolProtocolBoundaries } from "../capacity/tool-protocol-boundaries.js";
 
 /** Returns the Tool Calls in this Context that do not yet have a Result. */
 export function unresolvedToolCallIds(
@@ -230,7 +232,14 @@ export class ContextValidator {
             },
           );
         }
-        const ancestry = this.revisionAncestry(view, revision);
+        const ancestry = new Set([
+          revision.id,
+          ...(revision.parentRevisionId === null
+            ? []
+            : revisionAncestry(view, revision.parentRevisionId).map(
+                (candidate) => candidate.id,
+              )),
+        ]);
         const hasDelivery = view
           .listReminderDeliveriesByRun(reminder.runId)
           .some(
@@ -298,83 +307,23 @@ export class ContextValidator {
     blocks: readonly ContextBlock[],
     allowPendingToolCalls: boolean,
   ): void {
-    const calls = new Map<string, number>();
-    const results = new Set<string>();
-    blocks.forEach((block, index) => {
-      if (block.kind === "tool-call") {
-        if (calls.has(block.callId)) {
-          throw new ToolProtocolError(
-            "A Context contains duplicate Tool Call identifiers.",
-            {
-              callId: block.callId,
-            },
-          );
-        }
-        calls.set(block.callId, index);
-      } else if (block.kind === "tool-result") {
-        const callIndex = calls.get(block.callId);
-        if (callIndex === undefined || callIndex >= index) {
-          throw new ToolProtocolError(
-            "Tool Result must follow a known Tool Call.",
-            {
-              callId: block.callId,
-              blockId: block.id,
-            },
-          );
-        }
-        if (results.has(block.callId)) {
-          throw new ToolProtocolError(
-            "A Tool Call can have at most one result in a Context.",
-            {
-              callId: block.callId,
-            },
-          );
-        }
-        if (view.getObservation(block.observationId) === undefined) {
-          throw new ToolProtocolError(
-            "Tool Result references an unknown Observation.",
-            {
-              callId: block.callId,
-              observationId: block.observationId,
-            },
-          );
-        }
-        results.add(block.callId);
-      }
-    });
-    if (!allowPendingToolCalls) {
-      const pending = [...calls.keys()].filter(
-        (callId) => !results.has(callId),
-      );
-      if (pending.length > 0) {
+    const protocol = analyzeToolProtocolBoundaries(blocks);
+    for (const block of blocks) {
+      if (
+        block.kind === "tool-result" &&
+        view.getObservation(block.observationId) === undefined
+      ) {
         throw new ToolProtocolError(
-          "Model input contains unresolved Tool Calls.",
-          { callIds: pending },
+          "Tool Result references an unknown Observation.",
+          { callId: block.callId, observationId: block.observationId },
         );
       }
     }
-  }
-
-  private revisionAncestry(
-    view: ContextStoreView,
-    revision: ContextRevision,
-  ): Set<string> {
-    const result = new Set<string>([revision.id]);
-    let parentId = revision.parentRevisionId;
-    while (parentId !== null) {
-      if (result.has(parentId)) {
-        throw new ContextInvariantError(
-          "Context Revision ancestry contains a cycle.",
-          {
-            revisionId: revision.id,
-          },
-        );
-      }
-      result.add(parentId);
-      const parent = view.getRevision(parentId);
-      if (parent === undefined) break;
-      parentId = parent.parentRevisionId;
+    if (!allowPendingToolCalls && protocol.pendingToolCallIds.length > 0) {
+      throw new ToolProtocolError(
+        "Model input contains unresolved Tool Calls.",
+        { callIds: protocol.pendingToolCallIds },
+      );
     }
-    return result;
   }
 }

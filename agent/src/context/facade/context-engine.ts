@@ -5,6 +5,36 @@ import {
   StoreConflictError,
   UnsupportedOperationError,
 } from "../errors.js";
+import {
+  ContextMaintenanceService,
+  type ContextMaintenanceDecision,
+} from "../capacity/context-maintenance-service.js";
+import { ContextInspector } from "../diagnostics/context-inspector.js";
+import { RevisionDiffService } from "../diagnostics/revision-diff.js";
+import { BranchExplainer } from "../diagnostics/branch-explainer.js";
+import type {
+  ContextRevisionInspection,
+  ContextSequenceDiff,
+  ExecutionBranchExplanation,
+} from "../diagnostics/diagnostic-types.js";
+import type { ContextCapacityPolicy } from "../capacity/context-capacity-policy.js";
+import type { ContextSizer } from "../capacity/context-sizer.js";
+import { Utf8ContextSizer } from "../capacity/utf8-context-sizer.js";
+import type {
+  ContextMaintenanceAttempt,
+  ContextMaintenanceCancellationReason,
+  ContextMaintenanceCompletion,
+} from "../model/context-maintenance.js";
+import {
+  ExplorationControlService,
+  type ExecuteExplorationControlInput,
+  type ExplorationControlResult,
+} from "../exploration/exploration-control-service.js";
+import {
+  ExplorationService,
+  type CloseExplorationScopeInput,
+  type OpenExplorationScopeInput,
+} from "../exploration/exploration-service.js";
 import type { ContextBlock } from "../model/block.js";
 import type {
   ContextRange,
@@ -18,19 +48,32 @@ import type {
   SelectionAuditEvent,
   SerializedError,
 } from "../model/execution.js";
+import type {
+  ExplorationClosure,
+  ExplorationScope,
+} from "../model/exploration.js";
 import {
   SystemClock,
   UuidIdGenerator,
   type Clock,
+  type ContextMaintenanceAttemptId,
   type ContextRevisionId,
   type ExecutionBranchId,
+  type ExplorationScopeId,
   type IdGenerator,
   type ModelCallId,
   type ObservationId,
+  type PrefixCheckpointId,
+  type PrefixSquashId,
   type RunId,
   type TurnId,
 } from "../model/ids.js";
 import type { Reminder, ScheduleReminderInput } from "../model/reminder.js";
+import type {
+  PrefixCheckpoint,
+  PrefixSquashRecord,
+  PrefixSquashResult,
+} from "../model/prefix-squash.js";
 import type { Steer } from "../model/steer.js";
 import type {
   NewToolObservation,
@@ -42,17 +85,25 @@ import type {
   ModelOutput,
   PreparedModelCall,
   ProviderMessage,
+  ProviderToolDefinition,
 } from "../provider/provider-message.js";
 import { ScriptedModelProvider } from "../provider/scripted-model-provider.js";
 import { ContextEditor } from "../revision/context-editor.js";
+import { isRevisionAncestor } from "../revision/revision-lineage.js";
+import { PromiseTailBranchOperationCoordinator } from "../runtime/branch-operation-coordinator.js";
 import {
   type CompactBranchResult,
   type CommitModelOutputResult,
   type RecoveryReport,
   RunExecutor,
+  type PrepareModelCallOptions,
 } from "../runtime/run-executor.js";
 import type { ContextStore, ContextStoreView } from "../store/context-store.js";
 import { InMemoryContextStore } from "../store/in-memory-context-store.js";
+import {
+  PrefixSquashService,
+  type SquashToPrefixInput,
+} from "../squash/prefix-squash-service.js";
 import { ObservationService } from "../tool/observation-service.js";
 
 /** Replaceable adapters used to embed a ContextEngine. */
@@ -61,6 +112,7 @@ export interface ContextEngineOptions {
   readonly provider?: ModelProvider;
   readonly idGenerator?: IdGenerator;
   readonly clock?: Clock;
+  readonly contextSizer?: ContextSizer;
 }
 
 /**
@@ -76,6 +128,13 @@ export class ContextEngine {
   private readonly renderer: GenericContextRenderer;
   private readonly observations: ObservationService;
   private readonly executor: RunExecutor;
+  private readonly prefixSquashes: PrefixSquashService;
+  private readonly explorations: ExplorationService;
+  private readonly explorationControls: ExplorationControlService;
+  private readonly contextMaintenance: ContextMaintenanceService;
+  private readonly contextInspector: ContextInspector;
+  private readonly revisionDiffs: RevisionDiffService;
+  private readonly branchExplainer: BranchExplainer;
 
   public constructor(options: ContextEngineOptions = {}) {
     this.store = options.store ?? new InMemoryContextStore();
@@ -89,6 +148,42 @@ export class ContextEngine {
       this.ids,
       this.clock,
     );
+    const branchCoordinator = new PromiseTailBranchOperationCoordinator();
+    const contextSizer = options.contextSizer ?? new Utf8ContextSizer();
+    this.prefixSquashes = new PrefixSquashService(
+      this.store,
+      this.editor,
+      this.ids,
+      this.clock,
+      branchCoordinator,
+    );
+    this.explorations = new ExplorationService(
+      this.store,
+      this.prefixSquashes,
+      this.ids,
+      this.clock,
+      branchCoordinator,
+    );
+    this.explorationControls = new ExplorationControlService(
+      this.store,
+      this.editor,
+      this.explorations,
+      this.ids,
+      this.clock,
+      branchCoordinator,
+    );
+    this.contextMaintenance = new ContextMaintenanceService(
+      this.store,
+      this.editor,
+      this.renderer,
+      contextSizer,
+      this.ids,
+      this.clock,
+      branchCoordinator,
+    );
+    this.contextInspector = new ContextInspector(this.store);
+    this.revisionDiffs = new RevisionDiffService(this.store);
+    this.branchExplainer = new BranchExplainer(this.store);
     this.executor = new RunExecutor(
       this.store,
       this.editor,
@@ -97,6 +192,9 @@ export class ContextEngine {
       this.provider,
       this.ids,
       this.clock,
+      branchCoordinator,
+      this.prefixSquashes,
+      contextSizer,
     );
   }
 
@@ -274,6 +372,7 @@ export class ContextEngine {
       runId,
       contextRevisionId: rootContext.id,
       state: { kind: "ready-for-model" },
+      disposition: { kind: "active" },
       parentBranchId: null,
       forkReason: "run-root",
       createdAt: this.clock.now(),
@@ -326,8 +425,9 @@ export class ContextEngine {
   /** Materializes input and advances the Branch to model-streaming. */
   public async prepareModelCall(
     branchId: ExecutionBranchId,
+    options: PrepareModelCallOptions = {},
   ): Promise<PreparedModelCall> {
-    return this.executor.prepareModelCall(branchId);
+    return this.executor.prepareModelCall(branchId, options);
   }
 
   /** Runs the injected provider and commits its complete output. */
@@ -342,8 +442,9 @@ export class ContextEngine {
   public async runPreparedModelCall(
     modelCallId: ModelCallId,
     signal?: AbortSignal,
+    tools?: readonly ProviderToolDefinition[],
   ): Promise<CommitModelOutputResult> {
-    return this.executor.completePreparedModelCall(modelCallId, signal);
+    return this.executor.completePreparedModelCall(modelCallId, signal, tools);
   }
 
   /** Commits a complete Model Output; identical retries are idempotent. */
@@ -418,6 +519,43 @@ export class ContextEngine {
     };
   }): Promise<CompactBranchResult> {
     return this.executor.compactBranch(input);
+  }
+
+  /** Captures an immutable, closed stable Prefix on an active Branch. */
+  public async createPrefixCheckpoint(input: {
+    readonly branchId: ExecutionBranchId;
+  }): Promise<PrefixCheckpoint> {
+    return this.prefixSquashes.createPrefixCheckpoint(input);
+  }
+
+  /** Creates a new result Branch logically parented by a retained Prefix Revision. */
+  public async squashToPrefix(
+    input: SquashToPrefixInput,
+  ): Promise<PrefixSquashResult> {
+    return this.prefixSquashes.squashToPrefix(input);
+  }
+
+  /** Opens an auditable manual Exploration Scope at a stable Prefix. */
+  public async openExplorationScope(
+    input: OpenExplorationScopeInput,
+  ): Promise<ExplorationScope> {
+    return this.explorations.openExplorationScope(input);
+  }
+
+  /** Resolves a manual Exploration Scope with keep, squash, or abandon. */
+  public async closeExplorationScope(
+    input: CloseExplorationScopeInput,
+  ): Promise<ExplorationClosure> {
+    return this.explorations.closeExplorationScope(input);
+  }
+
+  /** Losslessly closes a final-output Scope under an explicit Runtime policy actor. */
+  public async keepExplorationScopeForFinalOutput(input: {
+    readonly scopeId: ExplorationScopeId;
+    readonly sourceBranchId: ExecutionBranchId;
+    readonly requestId: string;
+  }): Promise<ExplorationClosure> {
+    return this.explorations.keepForFinalOutput(input);
   }
 
   /** Marks a closed Branch completed without selecting it. */
@@ -613,29 +751,140 @@ export class ContextEngine {
     );
   }
 
+  /** Reads an immutable Prefix Checkpoint. */
+  public async getPrefixCheckpoint(
+    id: PrefixCheckpointId,
+  ): Promise<PrefixCheckpoint> {
+    return this.prefixSquashes.getPrefixCheckpoint(id);
+  }
+
+  /** Reads an immutable Prefix Squash audit record. */
+  public async getPrefixSquash(
+    id: PrefixSquashId,
+  ): Promise<PrefixSquashRecord> {
+    return this.prefixSquashes.getPrefixSquash(id);
+  }
+
+  /** Lists retained Prefix Squash audits for one Run. */
+  public async listPrefixSquashesByRun(
+    runId: RunId,
+  ): Promise<readonly PrefixSquashRecord[]> {
+    return this.prefixSquashes.listPrefixSquashesByRun(runId);
+  }
+
+  /** Reads one immutable Exploration Scope opening. */
+  public async getExplorationScope(
+    id: ExplorationScopeId,
+  ): Promise<ExplorationScope> {
+    return this.explorations.getExplorationScope(id);
+  }
+
+  /** Reads the immutable Closure for a Scope, or null while active. */
+  public async getExplorationClosure(
+    scopeId: ExplorationScopeId,
+  ): Promise<ExplorationClosure | null> {
+    return this.explorations.getExplorationClosure(scopeId);
+  }
+
+  /** Derives the active Exploration Scope for one Branch. */
+  public async getActiveExplorationScope(
+    branchId: ExecutionBranchId,
+  ): Promise<ExplorationScope | null> {
+    return this.explorations.getActiveExplorationScope(branchId);
+  }
+
+  /** Atomically executes one Runtime-owned exploration control Tool Call. */
+  public async executeExplorationControl(
+    input: ExecuteExplorationControlInput,
+  ): Promise<ExplorationControlResult> {
+    return this.explorationControls.execute(input);
+  }
+
+  /** Measures and persists one exact automatic maintenance decision. */
+  public async beginContextMaintenance(input: {
+    readonly branchId: ExecutionBranchId;
+    readonly policy: ContextCapacityPolicy;
+    readonly requestId: string;
+  }): Promise<ContextMaintenanceDecision> {
+    return this.contextMaintenance.begin(input);
+  }
+
+  /** Optimistically commits a generated summary and its Compaction. */
+  public async commitContextMaintenance(input: {
+    readonly attemptId: ContextMaintenanceAttemptId;
+    readonly summary: string;
+    readonly generatorIdentity: string;
+  }): Promise<CompactBranchResult> {
+    return this.contextMaintenance.commit(input);
+  }
+
+  /** Seals a failed/cancelled summary generation without changing Context. */
+  public async failContextMaintenance(input: {
+    readonly attemptId: ContextMaintenanceAttemptId;
+    readonly error: SerializedError;
+  }): Promise<void> {
+    return this.contextMaintenance.fail(input);
+  }
+
+  /** Explicitly seals a planned Attempt that will not invoke its generator. */
+  public async cancelContextMaintenance(input: {
+    readonly attemptId: ContextMaintenanceAttemptId;
+    readonly reason: ContextMaintenanceCancellationReason;
+  }): Promise<void> {
+    return this.contextMaintenance.cancel(input);
+  }
+
+  /** Reads one append-only Maintenance Attempt. */
+  public async getContextMaintenanceAttempt(
+    id: ContextMaintenanceAttemptId,
+  ): Promise<ContextMaintenanceAttempt> {
+    return this.store.read(async (view) =>
+      requireEntity(
+        view.getContextMaintenanceAttempt(id),
+        "context maintenance attempt",
+        id,
+      ),
+    );
+  }
+
+  /** Reads the sole Completion for an Attempt, or null while generation is external. */
+  public async getContextMaintenanceCompletion(
+    id: ContextMaintenanceAttemptId,
+  ): Promise<ContextMaintenanceCompletion | null> {
+    return this.store.read(
+      async (view) => view.getContextMaintenanceCompletion(id) ?? null,
+    );
+  }
+
+  /** Inspects one immutable Revision without exposing content by default. */
+  public async inspectContextRevision(input: {
+    readonly revisionId: ContextRevisionId;
+    readonly includeContent?: boolean;
+  }): Promise<ContextRevisionInspection> {
+    return this.contextInspector.inspect(input);
+  }
+
+  /** Explains two complete Block sequences as one deterministic splice. */
+  public async diffContextRevisions(input: {
+    readonly fromRevisionId: ContextRevisionId;
+    readonly toRevisionId: ContextRevisionId;
+  }): Promise<ContextSequenceDiff> {
+    return this.revisionDiffs.diff(input);
+  }
+
+  /** Aggregates retained execution, intervention, exploration, and maintenance audit. */
+  public async explainExecutionBranch(
+    branchId: ExecutionBranchId,
+  ): Promise<ExecutionBranchExplanation> {
+    return this.branchExplainer.explain(branchId);
+  }
+
   private assertRevisionBelongsToConversation(
     view: ContextStoreView,
     revisionId: string,
     initialRevisionId: string,
   ): void {
-    let cursor = view.getRevision(revisionId);
-    if (cursor === undefined) throw new ContextNotFoundError(revisionId);
-    const visited = new Set<string>();
-    while (cursor.parentRevisionId !== null) {
-      if (visited.has(cursor.id)) {
-        throw new ContextInvariantError(
-          "Context Revision ancestry contains a cycle.",
-          { revisionId },
-        );
-      }
-      visited.add(cursor.id);
-      cursor = requireEntity(
-        view.getRevision(cursor.parentRevisionId),
-        "revision",
-        cursor.parentRevisionId,
-      );
-    }
-    if (cursor.id !== initialRevisionId) {
+    if (!isRevisionAncestor(view, initialRevisionId, revisionId)) {
       throw new ContextInvariantError(
         "Explicit base Context belongs to another Conversation.",
         {

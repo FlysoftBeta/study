@@ -2,6 +2,10 @@ import { isDeepStrictEqual } from "node:util";
 import { ContextInvariantError, StoreConflictError } from "../errors.js";
 import type { ContextBlock } from "../model/block.js";
 import type { ContextRevision } from "../model/context-revision.js";
+import type {
+  ContextMaintenanceAttempt,
+  ContextMaintenanceCompletion,
+} from "../model/context-maintenance.js";
 import type { Conversation, Turn } from "../model/conversation.js";
 import type {
   ExecutionBranch,
@@ -9,10 +13,23 @@ import type {
   Run,
   SelectionAuditEvent,
 } from "../model/execution.js";
+import type {
+  ExplorationClosure,
+  ExplorationScope,
+} from "../model/exploration.js";
+import type { ContextOperationRequest } from "../model/operation-request.js";
 import type { Reminder, ReminderDelivery } from "../model/reminder.js";
+import type {
+  PrefixCheckpoint,
+  PrefixSquashRecord,
+} from "../model/prefix-squash.js";
 import type { SafePoint, Steer } from "../model/steer.js";
 import type { ToolObservation } from "../model/tool-observation.js";
 import { validateBranchContextCoherence } from "../revision/context-validator.js";
+import {
+  isRevisionAncestor,
+  revisionPath,
+} from "../revision/revision-lineage.js";
 import {
   emptyStoreSnapshot,
   type ContextStore,
@@ -226,6 +243,96 @@ class SnapshotView implements ContextStoreView {
           ),
     );
   }
+  public getPrefixCheckpoint(id: string): PrefixCheckpoint | undefined {
+    return findById(this.snapshot.prefixCheckpoints, id);
+  }
+  public listPrefixCheckpointsByRun(
+    runId: string,
+  ): readonly PrefixCheckpoint[] {
+    return clone(
+      this.snapshot.prefixCheckpoints.filter(
+        (checkpoint) => checkpoint.runId === runId,
+      ),
+    );
+  }
+  public getPrefixSquash(id: string): PrefixSquashRecord | undefined {
+    return findById(this.snapshot.prefixSquashes, id);
+  }
+  public getPrefixSquashByRequestId(
+    requestId: string,
+  ): PrefixSquashRecord | undefined {
+    const value = this.snapshot.prefixSquashes.find(
+      (record) => record.requestId === requestId,
+    );
+    return value === undefined ? undefined : clone(value);
+  }
+  public listPrefixSquashesByRun(runId: string): readonly PrefixSquashRecord[] {
+    return clone(
+      this.snapshot.prefixSquashes.filter((record) => record.runId === runId),
+    );
+  }
+  public getExplorationScope(id: string): ExplorationScope | undefined {
+    return findById(this.snapshot.explorationScopes, id);
+  }
+  public listExplorationScopesByRun(
+    runId: string,
+  ): readonly ExplorationScope[] {
+    return clone(
+      this.snapshot.explorationScopes.filter((scope) => scope.runId === runId),
+    );
+  }
+  public getExplorationClosureByScope(
+    scopeId: string,
+  ): ExplorationClosure | undefined {
+    const value = this.snapshot.explorationClosures.find(
+      (closure) => closure.scopeId === scopeId,
+    );
+    return value === undefined ? undefined : clone(value);
+  }
+  public listExplorationClosuresByRun(
+    runId: string,
+  ): readonly ExplorationClosure[] {
+    const scopeIds = new Set(
+      this.snapshot.explorationScopes
+        .filter((scope) => scope.runId === runId)
+        .map((scope) => scope.id),
+    );
+    return clone(
+      this.snapshot.explorationClosures.filter((closure) =>
+        scopeIds.has(closure.scopeId),
+      ),
+    );
+  }
+  public getOperationRequest(
+    requestId: string,
+  ): ContextOperationRequest | undefined {
+    const value = this.snapshot.operationRequests.find(
+      (request) => request.requestId === requestId,
+    );
+    return value === undefined ? undefined : clone(value);
+  }
+  public getContextMaintenanceAttempt(
+    id: string,
+  ): ContextMaintenanceAttempt | undefined {
+    return findById(this.snapshot.contextMaintenanceAttempts, id);
+  }
+  public listContextMaintenanceAttemptsByRun(
+    runId: string,
+  ): readonly ContextMaintenanceAttempt[] {
+    return clone(
+      this.snapshot.contextMaintenanceAttempts.filter(
+        (attempt) => attempt.runId === runId,
+      ),
+    );
+  }
+  public getContextMaintenanceCompletion(
+    attemptId: string,
+  ): ContextMaintenanceCompletion | undefined {
+    const value = this.snapshot.contextMaintenanceCompletions.find(
+      (completion) => completion.attemptId === attemptId,
+    );
+    return value === undefined ? undefined : clone(value);
+  }
 }
 
 class SnapshotTransaction extends SnapshotView implements ContextStoreTx {
@@ -384,6 +491,26 @@ class SnapshotTransaction extends SnapshotView implements ContextStoreTx {
       "forkReason",
       "createdAt",
     ]);
+    if (previous.disposition.kind === "superseded-by-squash") {
+      if (!isDeepStrictEqual(previous.disposition, value.disposition)) {
+        throw new StoreConflictError(
+          "branch",
+          value.id,
+          "superseded disposition is immutable",
+        );
+      }
+    } else if (value.disposition.kind === "superseded-by-squash") {
+      if (
+        previous.contextRevisionId !== value.contextRevisionId ||
+        !isDeepStrictEqual(previous.state, value.state)
+      ) {
+        throw new StoreConflictError(
+          "branch",
+          value.id,
+          "supersession cannot move the Context cursor or execution state",
+        );
+      }
+    }
     const revision = this.getRevision(value.contextRevisionId);
     if (revision !== undefined) {
       validateBranchContextCoherence(this, value, revision);
@@ -542,6 +669,99 @@ class SnapshotTransaction extends SnapshotView implements ContextStoreTx {
   public insertSelectionEvent(value: SelectionAuditEvent): void {
     insert(this.snapshot.selectionEvents, value, "selection event");
   }
+  public insertPrefixCheckpoint(value: PrefixCheckpoint): void {
+    insert(this.snapshot.prefixCheckpoints, value, "prefix checkpoint");
+  }
+  public insertPrefixSquash(value: PrefixSquashRecord): void {
+    if (
+      this.snapshot.prefixSquashes.some(
+        (record) => record.requestId === value.requestId,
+      ) ||
+      this.snapshot.operationRequests.some(
+        (request) => request.requestId === value.requestId,
+      )
+    ) {
+      throw new StoreConflictError(
+        "prefix squash request",
+        value.requestId,
+        "requestId already exists",
+      );
+    }
+    insert(this.snapshot.prefixSquashes, value, "prefix squash");
+  }
+  public insertExplorationScope(value: ExplorationScope): void {
+    insert(this.snapshot.explorationScopes, value, "exploration scope");
+  }
+  public insertExplorationClosure(value: ExplorationClosure): void {
+    if (
+      this.snapshot.explorationClosures.some(
+        (closure) => closure.scopeId === value.scopeId,
+      )
+    ) {
+      throw new StoreConflictError(
+        "exploration closure",
+        value.scopeId,
+        "scope is already closed",
+      );
+    }
+    insert(this.snapshot.explorationClosures, value, "exploration closure");
+  }
+  public insertOperationRequest(value: ContextOperationRequest): void {
+    if (
+      this.snapshot.operationRequests.some(
+        (request) => request.requestId === value.requestId,
+      ) ||
+      this.snapshot.prefixSquashes.some(
+        (record) => record.requestId === value.requestId,
+      )
+    ) {
+      throw new StoreConflictError(
+        "operation request",
+        value.requestId,
+        "requestId already exists",
+      );
+    }
+    this.snapshot.operationRequests.push(clone(value));
+  }
+  public insertContextMaintenanceAttempt(
+    value: ContextMaintenanceAttempt,
+  ): void {
+    insert(
+      this.snapshot.contextMaintenanceAttempts,
+      value,
+      "context maintenance attempt",
+    );
+  }
+  public insertContextMaintenanceCompletion(
+    value: ContextMaintenanceCompletion,
+  ): void {
+    if (
+      this.snapshot.contextMaintenanceCompletions.some(
+        (completion) => completion.attemptId === value.attemptId,
+      )
+    ) {
+      throw new StoreConflictError(
+        "context maintenance completion",
+        value.attemptId,
+        "attempt already has a Completion",
+      );
+    }
+    this.snapshot.contextMaintenanceCompletions.push(clone(value));
+  }
+}
+
+function explorationActorIsValid(
+  actor: ExplorationScope["openedBy"],
+  modelCallIds: ReadonlySet<string>,
+  toolCallIds: ReadonlySet<string>,
+): boolean {
+  if (actor.kind === "manual") return true;
+  if (actor.kind === "runtime-policy") {
+    return actor.reason === "final-output-with-active-scope";
+  }
+  return (
+    modelCallIds.has(actor.modelCallId) && toolCallIds.has(actor.toolCallId)
+  );
 }
 
 function requireReference(condition: boolean, message: string): void {
@@ -554,7 +774,7 @@ function requireReference(condition: boolean, message: string): void {
 
 /** Verifies persisted cross-entity references before a snapshot becomes visible. */
 export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
-  requireReference(snapshot.schemaVersion === 2, "unsupported schema version");
+  requireReference(snapshot.schemaVersion === 5, "unsupported schema version");
   const ids = (values: readonly { readonly id: string }[]): Set<string> =>
     new Set(values.map((value) => value.id));
   const conversationIds = ids(snapshot.conversations);
@@ -568,6 +788,10 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
   const reminderIds = ids(snapshot.reminders);
   const steerIds = ids(snapshot.steers);
   const safePointIds = ids(snapshot.safePoints);
+  const squashIds = ids(snapshot.prefixSquashes);
+  const explorationScopeIds = ids(snapshot.explorationScopes);
+  const explorationClosureIds = ids(snapshot.explorationClosures);
+  const maintenanceAttemptIds = ids(snapshot.contextMaintenanceAttempts);
   const turnsById = new Map(snapshot.turns.map((value) => [value.id, value]));
   const revisionsById = new Map(
     snapshot.revisions.map((value) => [value.id, value]),
@@ -575,6 +799,13 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
   const runsById = new Map(snapshot.runs.map((value) => [value.id, value]));
   const branchesById = new Map(
     snapshot.branches.map((value) => [value.id, value]),
+  );
+  const blocksById = new Map(snapshot.blocks.map((value) => [value.id, value]));
+  const checkpointsById = new Map(
+    snapshot.prefixCheckpoints.map((value) => [value.id, value]),
+  );
+  const squashesById = new Map(
+    snapshot.prefixSquashes.map((value) => [value.id, value]),
   );
   const callsById = new Map(
     snapshot.modelCalls.map((value) => [value.id, value]),
@@ -608,24 +839,6 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     }
   };
 
-  const revisionIsInLineage = (
-    targetRevisionId: string,
-    cursorRevisionId: string,
-  ): boolean => {
-    const visited = new Set<string>();
-    let cursor = revisionsById.get(cursorRevisionId);
-    while (cursor !== undefined) {
-      if (cursor.id === targetRevisionId) return true;
-      if (visited.has(cursor.id)) return false;
-      visited.add(cursor.id);
-      cursor =
-        cursor.parentRevisionId === null
-          ? undefined
-          : revisionsById.get(cursor.parentRevisionId);
-    }
-    return false;
-  };
-
   const allCollections: ReadonlyArray<readonly { readonly id: string }[]> = [
     snapshot.conversations,
     snapshot.turns,
@@ -640,6 +853,11 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     snapshot.steers,
     snapshot.safePoints,
     snapshot.selectionEvents,
+    snapshot.prefixCheckpoints,
+    snapshot.prefixSquashes,
+    snapshot.explorationScopes,
+    snapshot.explorationClosures,
+    snapshot.contextMaintenanceAttempts,
   ];
   for (const collection of allCollections) {
     requireReference(
@@ -788,16 +1006,408 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
         branchesById.get(branch.parentBranchId)?.runId === branch.runId,
       "branch parent belongs to another run",
     );
+    requireReference(
+      branch.disposition?.kind === "active" ||
+        (branch.disposition?.kind === "superseded-by-squash" &&
+          squashIds.has(branch.disposition.squashId) &&
+          branchIds.has(branch.disposition.resultBranchId)),
+      "branch disposition is invalid or references missing squash state",
+    );
     const revision = revisionsById.get(branch.contextRevisionId);
     if (revision !== undefined) {
       validateBranchContextCoherence(snapshotView, branch, revision);
     }
   }
+  requireReference(
+    new Set(snapshot.operationRequests.map((record) => record.requestId))
+      .size === snapshot.operationRequests.length,
+    "duplicate operation requestId",
+  );
+  requireReference(
+    snapshot.operationRequests.every(
+      (record) =>
+        record.requestId.trim().length > 0 &&
+        record.inputFingerprint.length > 0 &&
+        record.resultEntityId.length > 0,
+    ),
+    "invalid operation request ledger entry",
+  );
+  requireReference(
+    snapshot.operationRequests.every((record) => {
+      switch (record.operationKind) {
+        case "prefix-squash":
+          return squashIds.has(record.resultEntityId);
+        case "exploration-open":
+          return explorationScopeIds.has(record.resultEntityId);
+        case "exploration-close":
+          return explorationClosureIds.has(record.resultEntityId);
+        case "exploration-control":
+          return (
+            explorationScopeIds.has(record.resultEntityId) ||
+            explorationClosureIds.has(record.resultEntityId) ||
+            observationIds.has(record.resultEntityId)
+          );
+        case "context-maintenance-begin":
+          return maintenanceAttemptIds.has(record.resultEntityId);
+      }
+    }),
+    "operation request result entity is missing",
+  );
   assertNoParentCycles(
     snapshot.branches,
     (branch) => branch.parentBranchId,
     "branch",
   );
+  requireReference(
+    new Set(snapshot.prefixSquashes.map((record) => record.requestId)).size ===
+      snapshot.prefixSquashes.length,
+    "duplicate Prefix Squash requestId",
+  );
+  for (const checkpoint of snapshot.prefixCheckpoints) {
+    const branch = branchesById.get(checkpoint.branchId);
+    requireReference(
+      runIds.has(checkpoint.runId) &&
+        branch?.runId === checkpoint.runId &&
+        revisionIds.has(checkpoint.contextRevisionId),
+      "Prefix Checkpoint owner or Context is missing",
+    );
+    requireReference(
+      checkpoint.branchStateKind === "ready-for-model" ||
+        checkpoint.branchStateKind === "tool-result-committed" ||
+        checkpoint.branchStateKind === "model-output-committed",
+      "Prefix Checkpoint contains an unsupported captured state",
+    );
+    if (checkpoint.origin?.kind === "model-input-candidate") {
+      requireReference(
+        checkpoint.origin.branchId === checkpoint.branchId &&
+          checkpoint.origin.contextRevisionId === checkpoint.contextRevisionId,
+        "model-input candidate provenance does not match its Prefix Checkpoint",
+      );
+    }
+    requireReference(
+      branch !== undefined &&
+        isRevisionAncestor(
+          snapshotView,
+          checkpoint.contextRevisionId,
+          branch.contextRevisionId,
+        ),
+      "Prefix Checkpoint Context is outside its Branch lineage",
+    );
+  }
+  for (const record of snapshot.prefixSquashes) {
+    const checkpoint = checkpointsById.get(record.checkpointId);
+    const source = branchesById.get(record.sourceBranchId);
+    const result = branchesById.get(record.resultBranchId);
+    const prefixRevision =
+      checkpoint === undefined
+        ? undefined
+        : revisionsById.get(checkpoint.contextRevisionId);
+    const resultRevision = revisionsById.get(record.resultRevisionId);
+    requireReference(
+      checkpoint !== undefined && checkpoint.runId === record.runId,
+      "Prefix Squash checkpoint is missing or belongs to another Run",
+    );
+    requireReference(
+      source?.runId === record.runId && result?.runId === record.runId,
+      "Prefix Squash source/result Branch belongs to another Run",
+    );
+    requireReference(
+      source?.contextRevisionId === record.sourceHeadRevisionId,
+      "Prefix Squash source cursor no longer equals its recorded head",
+    );
+    requireReference(
+      source !== undefined &&
+        source.state.kind !== "model-streaming" &&
+        source.state.kind !== "tool-pending" &&
+        source.state.kind !== "tool-running",
+      "Prefix Squash source is not at a closed stable boundary",
+    );
+    requireReference(
+      source?.disposition.kind === "superseded-by-squash" &&
+        source.disposition.squashId === record.id &&
+        source.disposition.resultBranchId === record.resultBranchId,
+      "Prefix Squash source disposition does not reference its exact result",
+    );
+    requireReference(
+      result?.parentBranchId === record.sourceBranchId &&
+        result.forkReason === "prefix-squash" &&
+        result.disposition.kind === "active" &&
+        isRevisionAncestor(
+          snapshotView,
+          record.resultRevisionId,
+          result.contextRevisionId,
+        ),
+      "Prefix Squash result Branch is inconsistent",
+    );
+    requireReference(
+      resultRevision?.parentRevisionId === checkpoint?.contextRevisionId,
+      "Prefix Squash result Revision parent is not the checkpoint Prefix",
+    );
+    requireReference(
+      prefixRevision !== undefined &&
+        resultRevision !== undefined &&
+        (record.mode === "discard"
+          ? record.summaryBlockId === null &&
+            isDeepStrictEqual(resultRevision.blockIds, prefixRevision.blockIds)
+          : record.summaryBlockId !== null &&
+            isDeepStrictEqual(resultRevision.blockIds, [
+              ...prefixRevision.blockIds,
+              record.summaryBlockId,
+            ])),
+      "Prefix Squash mode does not match its result Blocks",
+    );
+    requireReference(
+      resultRevision?.operation.kind === "prefix-squash" &&
+        resultRevision.operation.checkpointId === record.checkpointId &&
+        resultRevision.operation.sourceBranchId === record.sourceBranchId &&
+        resultRevision.operation.sourceHeadRevisionId ===
+          record.sourceHeadRevisionId &&
+        resultRevision.operation.mode === record.mode &&
+        resultRevision.operation.summaryBlockId === record.summaryBlockId,
+      "Prefix Squash Revision operation does not match its audit record",
+    );
+    requireReference(
+      checkpoint !== undefined &&
+        revisionPath(
+          snapshotView,
+          checkpoint.contextRevisionId,
+          record.sourceHeadRevisionId,
+        ).length > 0,
+      "Prefix Squash source head does not descend from its Prefix",
+    );
+    requireReference(
+      record.externalEffectsAssertion === "none-or-read-only",
+      "Prefix Squash external-effects assertion is invalid",
+    );
+    requireReference(
+      typeof record.requestId === "string" && record.requestId.length > 0,
+      "Prefix Squash requestId is empty",
+    );
+    if (record.summaryBlockId !== null) {
+      const summary = blocksById.get(record.summaryBlockId);
+      requireReference(
+        summary?.kind === "exploration-summary" &&
+          summary.origin.checkpointId === record.checkpointId &&
+          summary.origin.sourceBranchId === record.sourceBranchId &&
+          summary.origin.sourceHeadRevisionId === record.sourceHeadRevisionId,
+        "Prefix Squash summary origin does not match its audit record",
+      );
+    }
+  }
+  for (const branch of snapshot.branches) {
+    if (branch.disposition?.kind !== "superseded-by-squash") continue;
+    const record = squashesById.get(branch.disposition.squashId);
+    requireReference(
+      record?.sourceBranchId === branch.id &&
+        record.resultBranchId === branch.disposition.resultBranchId,
+      "superseded Branch has no exact Prefix Squash audit",
+    );
+  }
+  requireReference(
+    new Set(snapshot.explorationClosures.map((closure) => closure.scopeId))
+      .size === snapshot.explorationClosures.length,
+    "Exploration Scope has more than one Closure",
+  );
+  const closedScopeIds = new Set(
+    snapshot.explorationClosures.map((closure) => closure.scopeId),
+  );
+  const activeScopeOwners = snapshot.explorationScopes
+    .filter((scope) => !closedScopeIds.has(scope.id))
+    .map((scope) => scope.ownerBranchId);
+  requireReference(
+    new Set(activeScopeOwners).size === activeScopeOwners.length,
+    "Execution Branch has more than one active Exploration Scope",
+  );
+  for (const scope of snapshot.explorationScopes) {
+    const owner = branchesById.get(scope.ownerBranchId);
+    const checkpoint = checkpointsById.get(scope.checkpointId);
+    requireReference(
+      runsById.has(scope.runId) && owner?.runId === scope.runId,
+      "Exploration Scope owner is missing or belongs to another Run",
+    );
+    requireReference(
+      checkpoint?.runId === scope.runId &&
+        checkpoint.branchId === scope.ownerBranchId,
+      "Exploration Scope checkpoint does not belong to its owner Branch",
+    );
+    requireReference(
+      checkpoint !== undefined &&
+        owner !== undefined &&
+        isRevisionAncestor(
+          snapshotView,
+          checkpoint.contextRevisionId,
+          owner.contextRevisionId,
+        ),
+      "Exploration Scope Prefix is outside its owner Branch lineage",
+    );
+    requireReference(
+      scope.goal.trim().length > 0 &&
+        new TextEncoder().encode(scope.goal).byteLength <= 4 * 1024,
+      "Exploration Scope goal is invalid",
+    );
+    requireReference(
+      explorationActorIsValid(scope.openedBy, modelCallIds, toolCallIds),
+      "Exploration Scope opening actor is invalid",
+    );
+  }
+  for (const closure of snapshot.explorationClosures) {
+    const scope = snapshot.explorationScopes.find(
+      (candidate) => candidate.id === closure.scopeId,
+    );
+    const checkpoint =
+      scope === undefined ? undefined : checkpointsById.get(scope.checkpointId);
+    const source = branchesById.get(closure.sourceBranchId);
+    const result = branchesById.get(closure.resultBranchId);
+    requireReference(
+      scope !== undefined && closure.sourceBranchId === scope.ownerBranchId,
+      "Exploration Closure source does not match its Scope owner",
+    );
+    requireReference(
+      checkpoint !== undefined &&
+        revisionIds.has(closure.sourceHeadRevisionId) &&
+        revisionPath(
+          snapshotView,
+          checkpoint.contextRevisionId,
+          closure.sourceHeadRevisionId,
+        ).length > 0,
+      "Exploration Closure source head does not descend from its Prefix",
+    );
+    requireReference(
+      source?.runId === scope?.runId && result?.runId === scope?.runId,
+      "Exploration Closure Branch belongs to another Run",
+    );
+    requireReference(
+      source !== undefined &&
+        isRevisionAncestor(
+          snapshotView,
+          closure.sourceHeadRevisionId,
+          source.contextRevisionId,
+        ),
+      "Exploration Closure source head is outside source lineage",
+    );
+    requireReference(
+      explorationActorIsValid(closure.closedBy, modelCallIds, toolCallIds),
+      "Exploration Closure actor is invalid",
+    );
+    if (closure.disposition === "squash") {
+      const record =
+        closure.squashRecordId === null
+          ? undefined
+          : squashesById.get(closure.squashRecordId);
+      requireReference(
+        closure.retainedSummary !== null &&
+          record?.sourceBranchId === closure.sourceBranchId &&
+          record.sourceHeadRevisionId === closure.sourceHeadRevisionId &&
+          record.resultBranchId === closure.resultBranchId &&
+          record.resultRevisionId === closure.resultRevisionId &&
+          record.mode === "summary",
+        "squashed Exploration Closure does not match its Prefix Squash",
+      );
+    } else {
+      requireReference(
+        closure.retainedSummary === null &&
+          closure.squashRecordId === null &&
+          closure.resultBranchId === closure.sourceBranchId &&
+          closure.resultRevisionId === closure.sourceHeadRevisionId,
+        "kept/abandoned Exploration Closure changed its source Context",
+      );
+    }
+  }
+  requireReference(
+    new Set(
+      snapshot.contextMaintenanceCompletions.map(
+        (completion) => completion.attemptId,
+      ),
+    ).size === snapshot.contextMaintenanceCompletions.length,
+    "Context Maintenance Attempt has more than one Completion",
+  );
+  for (const attempt of snapshot.contextMaintenanceAttempts) {
+    const branch = branchesById.get(attempt.branchId);
+    const source = revisionsById.get(attempt.sourceRevisionId);
+    requireReference(
+      runsById.has(attempt.runId) && branch?.runId === attempt.runId,
+      "Context Maintenance Attempt owner is missing",
+    );
+    requireReference(
+      source !== undefined,
+      "Context Maintenance Attempt source Revision is missing",
+    );
+    requireReference(
+      attempt.measurement.totalUnits >= 0 &&
+        attempt.measurement.blockUnits.length === source?.blockIds.length &&
+        attempt.measurement.blockUnits.every(
+          (item, index) =>
+            item.units >= 0 && item.blockId === source?.blockIds[index],
+        ),
+      "Context Maintenance measurement does not match its source Blocks",
+    );
+    if (attempt.plan.kind === "compaction") {
+      const from =
+        source?.blockIds.indexOf(attempt.plan.range.fromBlockId) ?? -1;
+      const through =
+        source?.blockIds.indexOf(attempt.plan.range.throughBlockId) ?? -1;
+      requireReference(
+        from >= 0 &&
+          through >= from &&
+          isDeepStrictEqual(
+            source?.blockIds.slice(from, through + 1),
+            attempt.plan.sourceBlockIds,
+          ),
+        "Context Maintenance plan does not match its source range",
+      );
+    }
+  }
+  for (const completion of snapshot.contextMaintenanceCompletions) {
+    const attempt = snapshot.contextMaintenanceAttempts.find(
+      (candidate) => candidate.id === completion.attemptId,
+    );
+    requireReference(
+      attempt !== undefined,
+      "Context Maintenance Completion has no Attempt",
+    );
+    if (
+      completion.status === "failed" ||
+      (completion.status === "cancelled" && attempt?.plan.kind === "compaction")
+    ) {
+      requireReference(
+        completion.failure !== null &&
+          completion.generatorIdentity === null &&
+          completion.summaryBlockId === null &&
+          completion.resultRevisionId === null,
+        "failed/cancelled Context Maintenance Completion is inconsistent",
+      );
+    } else if (attempt?.plan.kind === "compaction") {
+      const summary =
+        completion.summaryBlockId === null
+          ? undefined
+          : blocksById.get(completion.summaryBlockId);
+      const result =
+        completion.resultRevisionId === null
+          ? undefined
+          : revisionsById.get(completion.resultRevisionId);
+      requireReference(
+        completion.status === "completed" &&
+          completion.failure === null &&
+          completion.generatorIdentity !== null &&
+          summary?.kind === "historical-summary" &&
+          result?.operation.kind === "compaction" &&
+          result.operation.summaryBlockId === summary.id,
+        "completed Context Maintenance Compaction is inconsistent",
+      );
+    } else {
+      requireReference(
+        completion.failure === null &&
+          completion.generatorIdentity === null &&
+          completion.summaryBlockId === null &&
+          completion.resultRevisionId === null &&
+          ((attempt?.plan.kind === "not-needed" &&
+            completion.status === "completed") ||
+            (attempt?.plan.kind === "blocked" &&
+              completion.status === "cancelled")),
+        "sealed Context Maintenance decision is inconsistent",
+      );
+    }
+  }
   for (const call of snapshot.modelCalls) {
     requireReference(
       runIds.has(call.runId) && branchIds.has(call.branchId),
@@ -872,14 +1482,45 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     }
   }
   for (const observation of snapshot.observations) {
-    if (observation.provenance.kind === "replayed") {
+    const provenance = observation.provenance;
+    if (provenance.kind === "replayed") {
       requireReference(
-        runIds.has(observation.provenance.sourceRunId),
+        runIds.has(provenance.sourceRunId),
         "replayed observation run missing",
       );
       requireReference(
-        toolCallIds.has(observation.provenance.sourceCallId),
+        toolCallIds.has(provenance.sourceCallId),
         "replayed observation call missing",
+      );
+    } else if (provenance.kind === "executed") {
+      requireReference(
+        provenance.toolName.length > 0 &&
+          provenance.toolRevision.length > 0 &&
+          provenance.executionId.length > 0 &&
+          (provenance.effectClassification === undefined ||
+            provenance.effectClassification === "read-only" ||
+            provenance.effectClassification === "idempotent"),
+        "executed observation provenance is invalid",
+      );
+    } else if (provenance.kind === "policy-blocked") {
+      requireReference(
+        provenance.toolName.length > 0 &&
+          provenance.toolRevision.length > 0 &&
+          provenance.effectClassification === "idempotent" &&
+          provenance.policyCode === "EXPLORATION_TOOL_NOT_READ_ONLY",
+        "policy-blocked observation provenance is invalid",
+      );
+    } else if (provenance.kind === "synthetic") {
+      requireReference(
+        provenance.reason.length > 0,
+        "synthetic observation provenance is invalid",
+      );
+    } else {
+      requireReference(
+        provenance.toolName.length > 0 &&
+          provenance.toolRevision.length > 0 &&
+          provenance.environmentIdentity === "context-engine",
+        "Context control observation provenance is invalid",
       );
     }
   }
@@ -933,7 +1574,8 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     );
     requireReference(
       branch !== undefined &&
-        revisionIsInLineage(
+        isRevisionAncestor(
+          snapshotView,
           delivery.insertedRevisionId,
           branch.contextRevisionId,
         ),
@@ -974,7 +1616,11 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
         (revision) =>
           revision.blockIds.includes(block.id) &&
           branch !== undefined &&
-          revisionIsInLineage(revision.id, branch.contextRevisionId),
+          isRevisionAncestor(
+            snapshotView,
+            revision.id,
+            branch.contextRevisionId,
+          ),
       ),
     );
     requireReference(
@@ -1006,7 +1652,11 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
     const branch = branchesById.get(point.branchId);
     requireReference(
       branch !== undefined &&
-        revisionIsInLineage(point.contextRevisionId, branch.contextRevisionId),
+        isRevisionAncestor(
+          snapshotView,
+          point.contextRevisionId,
+          branch.contextRevisionId,
+        ),
       "safe point context is outside the Branch Context lineage",
     );
   }
@@ -1068,6 +1718,23 @@ export function validateStoreSnapshot(snapshot: ContextStoreSnapshot): void {
       requireReference(
         block.coveredBlockIds.every((id) => blockIds.has(id)),
         "summary covered block missing",
+      );
+    } else if (block.kind === "exploration-summary") {
+      requireReference(
+        checkpointsById.has(block.origin.checkpointId) &&
+          branchIds.has(block.origin.sourceBranchId) &&
+          revisionIds.has(block.origin.sourceHeadRevisionId),
+        "exploration summary origin reference missing",
+      );
+      requireReference(
+        snapshot.prefixSquashes.some(
+          (record) =>
+            record.summaryBlockId === block.id &&
+            record.checkpointId === block.origin.checkpointId &&
+            record.sourceBranchId === block.origin.sourceBranchId &&
+            record.sourceHeadRevisionId === block.origin.sourceHeadRevisionId,
+        ),
+        "exploration summary has no exact Prefix Squash audit",
       );
     }
   }
